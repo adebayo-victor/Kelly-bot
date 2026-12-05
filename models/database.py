@@ -10,7 +10,7 @@ def init_db():
     conn = get_connection()
     cursor = conn.cursor()
     
-    # Users table (simplified, no registration state)
+    # Users table (simple - just Telegram info)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
             telegram_user_id BIGINT PRIMARY KEY,
