@@ -2,12 +2,11 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from services.telegram_service import send_message, send_message_with_buttons
 from services.cloudinary_service import upload_file
-from services.marketplace_service import submit_to_marketplace, get_assignment_by_info
 from services.conversion_service import convert_file_if_needed, get_file_extension
 from models.database import get_connection
 from models.session import get_session, update_session, clear_session
 
-MAX_FILE_SIZE_MB = 10  # 10MB limit
+MAX_FILE_SIZE_MB = 10
 
 async def submit_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start the submit assignment flow"""
@@ -88,13 +87,6 @@ async def handle_submit_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         text = update.message.text
         
         if text.lower() in ['confirm', 'yes', 'y']:
-            # Submit to Marketplace
-            submission_id = submit_to_marketplace(
-                user_id,
-                data['assignment_id'],
-                data['file_url']
-            )
-            
             # Save to local database
             conn = get_connection()
             cursor = conn.cursor()
@@ -103,7 +95,7 @@ async def handle_submit_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 VALUES (%s, %s, %s, %s)
                 RETURNING id
             """, (data['assignment_id'], user_id, data['file_url'], data['final_filename']))
-            local_id = cursor.fetchone()['id']
+            submission_id = cursor.fetchone()['id']
             conn.commit()
             cursor.close()
             conn.close()
@@ -111,7 +103,7 @@ async def handle_submit_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             # Clear session
             clear_session(user_id)
             
-            await send_message(chat_id, f"✅ Submission successful!\n\nSubmission ID: #{local_id}\nMarketplace ID: #{submission_id}")
+            await send_message(chat_id, f"✅ Submission successful!\n\nSubmission ID: #{submission_id}")
         
         elif text.lower() in ['cancel', 'no', 'x']:
             clear_session(user_id)
