@@ -10,8 +10,6 @@ async def list_assignments_command(update: Update, context: ContextTypes.DEFAULT
     
     conn = get_connection()
     cursor = conn.cursor()
-    
-    # Get all assignments that haven't passed their due date
     cursor.execute("""
         SELECT id, course_code, title, due_date, required_format
         FROM assignments
@@ -20,7 +18,6 @@ async def list_assignments_command(update: Update, context: ContextTypes.DEFAULT
         LIMIT 10
     """)
     assignments = cursor.fetchall()
-    
     cursor.close()
     conn.close()
     
@@ -28,7 +25,6 @@ async def list_assignments_command(update: Update, context: ContextTypes.DEFAULT
         await send_message(chat_id, "📋 No upcoming assignments found.")
         return
     
-    # Format assignments
     list_text = "📋 Available Assignments:\n\n"
     
     for assignment in assignments:
@@ -36,7 +32,6 @@ async def list_assignments_command(update: Update, context: ContextTypes.DEFAULT
         if isinstance(due_date, str):
             due_date = datetime.fromisoformat(due_date)
         
-        # Format due date nicely
         due_str = due_date.strftime('%b %d, %Y at %H:%M')
         
         list_text += f"**{assignment['course_code']} - {assignment['title']}**\n"
