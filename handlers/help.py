@@ -13,7 +13,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "**For Students:**\n"
         "📋 /list - View available assignments\n"
         "📤 /submit - Submit an assignment\n"
-        "📅 /timetable - View your timetable\n"
         "📋 /deadlines - View upcoming deadlines\n\n"
         "**General:**\n"
         "❌ /cancel - Cancel current operation\n"
