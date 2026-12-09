@@ -11,7 +11,7 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ENV_ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
-RAW_VERCEL_URL = os.getenv("RAW_VERCEL_URL", "")
+RAW_VERCEL_URL = os.getenv("VERCEL_URL", "")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if RAW_VERCEL_URL:
@@ -257,6 +257,34 @@ DASHBOARD_TEMPLATE = """
                 {% endif %}
             </tbody>
         </table>
+
+        <h3 style="margin-top:30px;">📥 Student Submissions Log</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>Code</th>
+                    <th>Student ID</th>
+                    <th>Name</th>
+                    <th>File Info</th>
+                    <th>Time</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% if submissions %}
+                    {% for sub in submissions %}
+                    <tr>
+                        <td><code>{{ sub[1] }}</code></td>
+                        <td>{{ sub[2] }}</td>
+                        <td>{{ sub[3] }}</td>
+                        <td>{{ sub[4] }}</td>
+                        <td>{{ sub[5] }}</td>
+                    </tr>
+                    {% endfor %}
+                {% else %}
+                    <tr><td colspan="5" class="no-msg">No student submissions received yet.</td></tr>
+                {% endif %}
+            </tbody>
+        </table>
     </div>
 </body>
 </html>
@@ -268,6 +296,7 @@ def dashboard():
     assignments = []
     admins = []
     known_users = []
+    submissions = []
     
     conn = get_db_connection()
     if conn:
@@ -281,14 +310,19 @@ def dashboard():
             cur.execute("SELECT id, telegram_user_id, name, added_at FROM admin_id ORDER BY id DESC;")
             admins = cur.fetchall()
             
-            # Get raw list of unique users via subquery group
+            # Get unique users safely via sub-select query
             cur.execute("""
-                SELECT user_id, MIN(name) as name, MIN(username) as username 
-                FROM telegram_messages 
-                GROUP BY user_id 
+                SELECT DISTINCT user_id, 
+                       (SELECT name FROM telegram_messages WHERE user_id = tm.user_id ORDER BY id DESC LIMIT 1) as name,
+                       (SELECT username FROM telegram_messages WHERE user_id = tm.user_id ORDER BY id DESC LIMIT 1) as username
+                FROM telegram_messages tm
                 ORDER BY user_id DESC;
             """)
             known_users = cur.fetchall()
+
+            # Get student submissions log
+            cur.execute("SELECT id, assignment_code, student_id, student_name, file_info, submitted_at FROM submissions ORDER BY id DESC LIMIT 20;")
+            submissions = cur.fetchall()
             
             cur.close()
             conn.close()
@@ -300,12 +334,12 @@ def dashboard():
         assignments=assignments,
         admins=admins,
         known_users=known_users,
+        submissions=submissions,
         health=health_data
     )
 
 @app.route("/promote", methods=["POST"])
 def promote_admin():
-    """Promotes user directly from the user table row button."""
     tg_id = request.form.get("telegram_user_id")
     name = request.form.get("name", "Admin")
     timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -344,6 +378,7 @@ def telegram_webhook():
         text = message.get("text", "").strip()
         timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
+        # 1. Log incoming message
         conn = get_db_connection()
         if conn:
             try:
@@ -358,6 +393,7 @@ def telegram_webhook():
             except Exception as e:
                 print(f"❌ DB Log Error: {e}")
 
+        # 2. Assignment Creation (Admin Format: assignment create/title/content/format/filter/deadline)
         if text.startswith("assignment create/"):
             if not is_user_admin(user_id):
                 send_telegram_message(chat_id, "❌ Unauthorized: Only registered administrators can create assignments.")
@@ -402,6 +438,7 @@ def telegram_webhook():
                 except Exception as e:
                     send_telegram_message(chat_id, f"❌ Error processing assignment creation: {e}")
 
+        # 3. Assignment Discovery (Format: assignment/<filter>)
         elif text.startswith("assignment/") and not text.startswith("assignment create/"):
             try:
                 search_filter = text.replace("assignment/", "", 1).strip()
@@ -427,8 +464,53 @@ def telegram_webhook():
             except Exception as e:
                 send_telegram_message(chat_id, f"❌ Search error: {e}")
 
+        # 4. Student Assignment Submission (Format: /submit CODE)
+        elif text.startswith("/submit") or "document" in message:
+            doc = message.get("document")
+            parts = text.split()
+            
+            if len(parts) >= 2:
+                code = parts[1].strip().upper()
+                conn = get_db_connection()
+                if conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT assignment_code, submission_format, deadline FROM assignments WHERE assignment_code = %s;", (code,))
+                    assignment = cur.fetchone()
+                    cur.close()
+                    conn.close()
+
+                    if assignment:
+                        db_code, req_format, deadline = assignment
+                        
+                        # Compare deadline safely
+                        now = datetime.datetime.now()
+                        if now > deadline:
+                            send_telegram_message(chat_id, f"❌ Submission failed: The deadline for assignment `{code}` has passed.")
+                        else:
+                            file_desc = "Text Submission"
+                            if doc:
+                                file_name = doc.get("file_name", "unknown_file")
+                                file_desc = f"File: {file_name}"
+
+                            # Save submission to database
+                            conn = get_db_connection()
+                            if conn:
+                                cur = conn.cursor()
+                                cur.execute(
+                                    "INSERT INTO submissions (assignment_code, student_id, student_name, file_info) VALUES (%s, %s, %s, %s);",
+                                    (code, user_id, first_name, file_desc)
+                                )
+                                conn.commit()
+                                cur.close()
+                                conn.close()
+                                send_telegram_message(chat_id, f"✅ Success! Your submission for assignment `{code}` has been recorded.")
+                    else:
+                        send_telegram_message(chat_id, f"❌ Assignment code `{code}` not found.")
+            else:
+                send_telegram_message(chat_id, "⚠️ Please specify the assignment code.\nExample: `/submit BIO-1234`")
+
         elif text == "/start":
-            send_telegram_message(chat_id, "Welcome! 🎓\n- To search for assignments, type: `assignment/YourFilter`")
+            send_telegram_message(chat_id, "Welcome to the Assignment Bot! 🎓\n- To search assignments, type: `assignment/YourFilter`\n- To submit, type: `/submit CODE` with your file")
 
     return jsonify({"status": "ok"}), 200
 
