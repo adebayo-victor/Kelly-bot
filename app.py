@@ -31,10 +31,13 @@ def get_db_connection():
         return None
 
 def init_db():
+    """Initializes all required database tables if they don't already exist."""
     conn = get_db_connection()
     if conn:
         try:
             cur = conn.cursor()
+            
+            # 1. Messages table
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS telegram_messages (
                     id SERIAL PRIMARY KEY,
@@ -45,10 +48,32 @@ def init_db():
                     text TEXT
                 );
             """)
+            
+            # 2. Assignments table
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS assignments (
+                    id SERIAL PRIMARY KEY,
+                    created_at VARCHAR(20),
+                    task_title TEXT,
+                    assigned_to BIGINT,
+                    status VARCHAR(50) DEFAULT 'Pending'
+                );
+            """)
+            
+            # 3. Admin ID table
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS admin_id (
+                    id SERIAL PRIMARY KEY,
+                    telegram_user_id BIGINT UNIQUE,
+                    name VARCHAR(100),
+                    added_at VARCHAR(20)
+                );
+            """)
+
             conn.commit()
             cur.close()
             conn.close()
-            print("✅ Database table verified/created successfully.")
+            print("✅ All database tables (messages, assignments, admin_id) verified/created successfully.")
         except Exception as e:
             print(f"❌ Table Creation Error: {e}")
 
