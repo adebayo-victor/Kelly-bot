@@ -11,7 +11,7 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ENV_ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
-RAW_VERCEL_URL = os.getenv("RAW_VERCEL_URL", "")
+RAW_VERCEL_URL = os.getenv("VERCEL_URL", "")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if RAW_VERCEL_URL:
