@@ -54,8 +54,23 @@ def init_db():
         except Exception as e:
             print(f"❌ Table Creation Error: {e}")
 
-# Run table initialization on startup
+def auto_set_webhook():
+    """Automatically registers the webhook URL with Telegram on startup."""
+    if BOT_TOKEN and RAW_VERCEL_URL and "Not configured" not in WEBHOOK_URL:
+        try:
+            api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook"
+            response = requests.get(api_url, params={"url": WEBHOOK_URL}, timeout=5)
+            result = response.json()
+            if result.get("ok"):
+                print("✅ Webhook automatically registered with Telegram successfully!")
+            else:
+                print(f"⚠️ Auto-webhook registration warning: {result.get('description')}")
+        except Exception as e:
+            print(f"❌ Could not auto-register webhook: {e}")
+
+# Run table initialization and auto-register webhook on startup
 init_db()
+auto_set_webhook()
 
 def check_system_health():
     """Performs live diagnostics on our external Lego blocks (DB & Telegram)."""
@@ -104,7 +119,7 @@ def check_system_health():
 
     return health
 
-# Enhanced Dashboard template layout featuring the System Status Panel
+# Enhanced Dashboard template layout featuring the System Status Panel & Frontend Webhook View
 DASHBOARD_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -160,9 +175,14 @@ DASHBOARD_TEMPLATE = """
             </div>
         </div>
 
+        <!-- FRONTEND WEBHOOK DISPLAY & MANUAL REGISTRATION TRIGGER -->
         <div class="config-full">
             <b>Webhook Target Configured:</b> <code>{{ webhook_url }}</code><br>
-            <b>Admin ID Reference:</b> <code>{{ admin_id }}</code>
+            <b>Admin ID Reference:</b> <code>{{ admin_id }}</code><br><br>
+            <b>⚡ Quick Action:</b> 
+            <a href="https://api.telegram.org/bot{{ token_val }}/setWebhook?url={{ webhook_url }}" target="_blank" style="color: #0088cc; font-weight: bold; text-decoration: underline;">
+                Click here to manually re-register this webhook with Telegram
+            </a>
         </div>
         
         <h3>📥 Stored Historical Messages</h3>
@@ -220,6 +240,7 @@ def dashboard():
         messages=messages,
         webhook_url=WEBHOOK_URL,
         admin_id=ADMIN_ID or "Not Set",
+        token_val=BOT_TOKEN or "MISSING_TOKEN",
         health=health_data
     )
 
