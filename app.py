@@ -194,7 +194,7 @@ NAV = {"📚 Assignments": "find", "🧾 My work": "work", "🔄 Convert a file"
 HOME = [("🏠 Menu", "cancel")]
 HELP = ("Here is what I can do:\n\n"
         "📚 Assignments: find your task and send your work\n"
-        "🧾 My work: see what you've submitted and your scores\n"
+        "🧾 My work: see what you've submitted\n"
         "🔄 Convert a file: or just send me a photo, PDF or Word file\n"
         "📊 Make Excel: type a list, get a spreadsheet\n\n"
         "Have a code like BIO-1234? Just type it.")
@@ -424,6 +424,32 @@ def owned(uid, aid):
         raise ValueError("That isn't your assignment.")
     return a
 
+def send_zip(chat, code, subs):
+    """Zip every submission. Telegram caps bot uploads at 50 MB, so split into parts."""
+    if not subs:
+        return say(chat, "Nobody has submitted yet.", [HOME])
+    say(chat, "⏳ Packing the files…")
+    clean = lambda t: "".join(c if c.isalnum() or c in " ._-" else "_" for c in t)[-60:]
+    buf, part, failed = io.BytesIO(), 1, []
+    z = zipfile.ZipFile(buf, "w")
+    for n, sub in enumerate(subs, 1):
+        try:
+            blob = download(sub["file_id"])
+        except Exception:
+            failed.append(sub["name"])
+            continue
+        if z.namelist() and buf.tell() + len(blob) > 45 * 1024 * 1024:
+            z.close()
+            send_file(chat, f"{code}_part{part}.zip", buf.getvalue())
+            buf, part = io.BytesIO(), part + 1
+            z = zipfile.ZipFile(buf, "w")
+        z.writestr(f"{n:02d}_{clean(sub['name'])}_{clean(sub['file_name'])}", blob)
+    z.close()
+    if z.namelist():
+        send_file(chat, f"{code}.zip" if part == 1 else f"{code}_part{part}.zip", buf.getvalue())
+    if failed:
+        say(chat, "Couldn't fetch work from: " + ", ".join(failed) + ". Try again.")
+
 def on_button(chat, uid, name, key):
     step, data = get_session(uid)
     action, _, arg = key.partition(":")
@@ -434,8 +460,7 @@ def on_button(chat, uid, name, key):
     elif action == "work":
         rows = q("""SELECT a.code, a.title, s.score FROM submissions s JOIN assignments a
                     ON a.id=s.assignment_id WHERE s.student_id=%s ORDER BY s.id DESC LIMIT 10""", (uid,))
-        say(chat, "\n".join(f"✅ {r['code']} {r['title']}: "
-                            f"{'score ' + r['score'] if r['score'] else 'not marked yet'}" for r in rows)
+        say(chat, "\n".join(f"✅ {r['code']} {r['title']}: submitted" for r in rows)
             or "You haven't submitted anything yet.", [[("📚 Find an assignment", "find")]])
     elif action == "back" and step and step.startswith("new:"):
         ask(chat, uid, ORDER[max(ORDER.index(step[4:]) - 1, 0)], data)
@@ -506,8 +531,7 @@ def on_button(chat, uid, name, key):
         n = q("SELECT count(*) n FROM submissions WHERE assignment_id=%s", (a["id"],), True)["n"]
         i = a["id"]
         say(chat, f"{a['code']}: {n} submissions{' (closed)' if a['closed'] else ''}",
-            [[("Export marksheet", f"export:{i}"), ("Get files", f"get:{i}")],
-             [("Return results", f"marks:{i}"), ("Close", f"close:{i}")], CANCEL])
+            [[("📦 Download ZIP", f"get:{i}")], [("🔒 Close submissions", f"close:{i}")], CANCEL])
     elif action in ("export", "get", "marks", "close"):
         a = owned(uid, int(arg))
         subs = q("SELECT * FROM submissions WHERE assignment_id=%s ORDER BY name", (a["id"],))
@@ -516,10 +540,7 @@ def on_button(chat, uid, name, key):
                      s["score"], s["comment"]] for s in subs]
             send_file(chat, f"{a['code']}.xlsx", make_xlsx([MARKS] + rows))
         elif action == "get":
-            for s in subs:
-                photo = s["file_name"].startswith("photo_")
-                api("sendPhoto" if photo else "sendDocument", chat_id=chat, caption=s["name"],
-                    **{"photo" if photo else "document": s["file_id"]})
+            send_zip(chat, a["code"], subs)
         elif action == "marks":
             set_session(uid, "marks", {"aid": a["id"]})
             say(chat, "Upload the marked sheet.", [CANCEL])
