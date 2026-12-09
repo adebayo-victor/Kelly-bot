@@ -162,9 +162,8 @@ DASHBOARD_TEMPLATE = """
         .card { background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; padding: 15px; }
         .card h3 { margin-top: 0; font-size: 15px; color: #495057; border-bottom: 1px solid #dee2e6; padding-bottom: 8px; }
         .card p { font-size: 13px; margin: 6px 0; }
-        .admin-box { background: #e8f4fd; border: 1px solid #b6e0fe; border-radius: 6px; padding: 15px; margin-bottom: 20px; border-left: 4px solid #0088cc; }
-        .admin-box select { padding: 8px; margin: 5px 10px 5px 0; border: 1px solid #ccc; border-radius: 4px; width: 320px; font-family: inherit; }
-        .admin-box button { background: #0088cc; color: white; border: none; padding: 9px 15px; border-radius: 4px; cursor: pointer; font-weight: bold; }
+        .btn-promote { background: #28a745; color: white; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px; text-decoration: none; display: inline-block;}
+        .btn-promote:hover { background: #218838; }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; }
         th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; font-size: 14px; }
         th { background-color: #f8f9fa; }
@@ -188,32 +187,50 @@ DASHBOARD_TEMPLATE = """
             </div>
         </div>
 
-        <!-- DROPDOWN PROMOTE ADMIN PANEL -->
-        <div class="admin-box">
-            <h3>👑 Promote User to Admin</h3>
-            <form action="/promote" method="POST">
-                <select name="telegram_user_id" required>
-                    <option value="" disabled selected>-- Select a user who has messaged the bot --</option>
-                    {% for user in known_users %}
-                        <option value="{{ user[0] }}">{{ user[1] }} (ID: {{ user[0] }}, @{{ user[2] }})</option>
-                    {% endfor %}
-                </select>
-                <button type="submit">Promote Selected User 🛡️</button>
-            </form>
-            
-            <h4 style="margin: 15px 0 5px 0;">Current Database Admins:</h4>
-            <ul>
-                {% if admins %}
-                    {% for adm in admins %}
-                        <li><b>{{ adm[2] }}</b> (ID: <code>{{ adm[1] }}</code>) added on {{ adm[3] }}</li>
+        <h3>👑 Known Users Who Messaged the Bot (Click to Promote)</h3>
+        <table>
+            <thead>
+                <tr>
+                    <th>User ID</th>
+                    <th>Name</th>
+                    <th>Username</th>
+                    <th>Action</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% if known_users %}
+                    {% for u in known_users %}
+                    <tr>
+                        <td><code>{{ u[0] }}</code></td>
+                        <td><b>{{ u[1] }}</b></td>
+                        <td>@{{ u[2] }}</td>
+                        <td>
+                            <form action="/promote" method="POST" style="margin:0;">
+                                <input type="hidden" name="telegram_user_id" value="{{ u[0] }}">
+                                <input type="hidden" name="name" value="{{ u[1] }}">
+                                <button type="submit" class="btn-promote">Promote to Admin 🛡️</button>
+                            </form>
+                        </td>
+                    </tr>
                     {% endfor %}
                 {% else %}
-                    <li>No extra database admins found (Env fallback active).</li>
+                    <tr><td colspan="4" class="no-msg">No users recorded yet. Send a message to your bot!</td></tr>
                 {% endif %}
-            </ul>
-        </div>
+            </tbody>
+        </table>
 
-        <h3>📚 Active Assignments</h3>
+        <h3 style="margin-top:30px;">Current Database Admins</h3>
+        <ul>
+            {% if admins %}
+                {% for adm in admins %}
+                    <li><b>{{ adm[2] }}</b> (ID: <code>{{ adm[1] }}</code>) added on {{ adm[3] }}</li>
+                {% endfor %}
+            {% else %}
+                <li>No extra database admins found (Env fallback active).</li>
+            {% endif %}
+        </ul>
+
+        <h3 style="margin-top:30px;">📚 Active Assignments</h3>
         <table>
             <thead>
                 <tr>
@@ -264,16 +281,12 @@ def dashboard():
             cur.execute("SELECT id, telegram_user_id, name, added_at FROM admin_id ORDER BY id DESC;")
             admins = cur.fetchall()
             
-            # Get unique users who have ever messaged the bot (DISTINCT user_id)
-            # Get unique users ordered by their latest activity
+            # Get raw list of unique users via subquery group
             cur.execute("""
-                SELECT user_id, name, username 
-                FROM (
-                    SELECT user_id, name, username, 
-                           ROW_NUMBER() OVER(PARTITION BY user_id ORDER BY id DESC) as rn
-                    FROM telegram_messages
-                ) t 
-                WHERE rn = 1;
+                SELECT user_id, MIN(name) as name, MIN(username) as username 
+                FROM telegram_messages 
+                GROUP BY user_id 
+                ORDER BY user_id DESC;
             """)
             known_users = cur.fetchall()
             
@@ -292,32 +305,25 @@ def dashboard():
 
 @app.route("/promote", methods=["POST"])
 def promote_admin():
-    """Promotes selected user ID from dropdown and handles their name mapping."""
+    """Promotes user directly from the user table row button."""
     tg_id = request.form.get("telegram_user_id")
+    name = request.form.get("name", "Admin")
     timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    resolved_name = "Platform Admin"
 
     if tg_id:
         conn = get_db_connection()
         if conn:
             try:
                 cur = conn.cursor()
-                # Find their name from message history
-                cur.execute("SELECT name FROM telegram_messages WHERE user_id = %s LIMIT 1;", (tg_id,))
-                row = cur.fetchone()
-                if row and row[0]:
-                    resolved_name = row[0]
-                
-                # Insert into admin table
                 cur.execute(
                     "INSERT INTO admin_id (telegram_user_id, name, added_at) VALUES (%s, %s, %s) ON CONFLICT (telegram_user_id) DO NOTHING;",
-                    (tg_id, resolved_name, timestamp)
+                    (tg_id, name, timestamp)
                 )
                 conn.commit()
                 cur.close()
                 conn.close()
                 
-                send_telegram_message(tg_id, f"🎉 Hello {resolved_name}, you have been promoted to an Administrator!")
+                send_telegram_message(tg_id, f"🎉 Hello {name}, you have been promoted to an Administrator!")
             except Exception as e:
                 print(f"❌ Promote admin error: {e}")
 
