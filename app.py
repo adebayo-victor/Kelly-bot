@@ -11,7 +11,7 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ENV_ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
-RAW_VERCEL_URL = os.getenv("RAW_VERCEL_URL", "")
+RAW_VERCEL_URL = os.getenv("VERCEL_URL", "")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if RAW_VERCEL_URL:
@@ -163,7 +163,7 @@ DASHBOARD_TEMPLATE = """
         .card h3 { margin-top: 0; font-size: 15px; color: #495057; border-bottom: 1px solid #dee2e6; padding-bottom: 8px; }
         .card p { font-size: 13px; margin: 6px 0; }
         .admin-box { background: #e8f4fd; border: 1px solid #b6e0fe; border-radius: 6px; padding: 15px; margin-bottom: 20px; border-left: 4px solid #0088cc; }
-        .admin-box input { padding: 8px; margin: 5px 10px 5px 0; border: 1px solid #ccc; border-radius: 4px; width: 280px; }
+        .admin-box select { padding: 8px; margin: 5px 10px 5px 0; border: 1px solid #ccc; border-radius: 4px; width: 320px; font-family: inherit; }
         .admin-box button { background: #0088cc; color: white; border: none; padding: 9px 15px; border-radius: 4px; cursor: pointer; font-weight: bold; }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; }
         th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; font-size: 14px; }
@@ -188,12 +188,17 @@ DASHBOARD_TEMPLATE = """
             </div>
         </div>
 
-        <!-- SIMPLIFIED PROMOTE ADMIN PANEL -->
+        <!-- DROPDOWN PROMOTE ADMIN PANEL -->
         <div class="admin-box">
-            <h3>👑 Promote User to Admin by ID</h3>
+            <h3>👑 Promote User to Admin</h3>
             <form action="/promote" method="POST">
-                <input type="text" name="telegram_user_id" placeholder="Enter Telegram User ID (e.g., 7760238762)" required>
-                <button type="submit">Auto-Detect Name & Promote 🛡️</button>
+                <select name="telegram_user_id" required>
+                    <option value="" disabled selected>-- Select a user who has messaged the bot --</option>
+                    {% for user in known_users %}
+                        <option value="{{ user[0] }}">{{ user[1] }} (ID: {{ user[0] }}, @{{ user[2] }})</option>
+                    {% endfor %}
+                </select>
+                <button type="submit">Promote Selected User 🛡️</button>
             </form>
             
             <h4 style="margin: 15px 0 5px 0;">Current Database Admins:</h4>
@@ -245,15 +250,27 @@ def dashboard():
     health_data = check_system_health()
     assignments = []
     admins = []
+    known_users = []
+    
     conn = get_db_connection()
     if conn:
         try:
             cur = conn.cursor()
+            # Get active assignments
             cur.execute("SELECT id, assignment_code, title, content, submission_format, filter_tag, deadline FROM assignments ORDER BY id DESC;")
             assignments = cur.fetchall()
             
+            # Get existing platform admins
             cur.execute("SELECT id, telegram_user_id, name, added_at FROM admin_id ORDER BY id DESC;")
             admins = cur.fetchall()
+            
+            # Get unique users who have ever messaged the bot (DISTINCT user_id)
+            cur.execute("""
+                SELECT DISTINCT ON (user_id) user_id, name, username 
+                FROM telegram_messages 
+                ORDER BY user_id, id DESC;
+            """)
+            known_users = cur.fetchall()
             
             cur.close()
             conn.close()
@@ -264,34 +281,27 @@ def dashboard():
         DASHBOARD_TEMPLATE, 
         assignments=assignments,
         admins=admins,
+        known_users=known_users,
         health=health_data
     )
 
 @app.route("/promote", methods=["POST"])
 def promote_admin():
-    """Pulls the name automatically from database records or Telegram API based on ID."""
+    """Promotes selected user ID from dropdown and handles their name mapping."""
     tg_id = request.form.get("telegram_user_id")
     timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    resolved_name = "Unknown Admin"
+    resolved_name = "Platform Admin"
 
     if tg_id:
         conn = get_db_connection()
         if conn:
             try:
                 cur = conn.cursor()
-                # 1. Try to find user name from past messages stored in DB
+                # Find their name from message history
                 cur.execute("SELECT name FROM telegram_messages WHERE user_id = %s LIMIT 1;", (tg_id,))
                 row = cur.fetchone()
                 if row and row[0]:
                     resolved_name = row[0]
-                else:
-                    # 2. Fallback: Query Telegram getChat API if they haven't chatted recently
-                    if BOT_TOKEN:
-                        r = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChat", params={"chat_id": tg_id}, timeout=5)
-                        res_data = r.json()
-                        if res_data.get("ok"):
-                            chat_info = res_data.get("result", {})
-                            resolved_name = chat_info.get("first_name", "Telegram User")
                 
                 # Insert into admin table
                 cur.execute(
