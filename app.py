@@ -265,10 +265,15 @@ def dashboard():
             admins = cur.fetchall()
             
             # Get unique users who have ever messaged the bot (DISTINCT user_id)
+            # Get unique users ordered by their latest activity
             cur.execute("""
-                SELECT DISTINCT ON (user_id) user_id, name, username 
-                FROM telegram_messages 
-                ORDER BY user_id, id DESC;
+                SELECT user_id, name, username 
+                FROM (
+                    SELECT user_id, name, username, 
+                           ROW_NUMBER() OVER(PARTITION BY user_id ORDER BY id DESC) as rn
+                    FROM telegram_messages
+                ) t 
+                WHERE rn = 1;
             """)
             known_users = cur.fetchall()
             
