@@ -1,5 +1,6 @@
 """Assignment and file bot."""
-import hmac, io, os, random, subprocess, tempfile, time, zipfile
+import hmac, io, os, random, subprocess, tempfile, threading, time, zipfile
+from psycopg2.pool import ThreadedConnectionPool
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests, psycopg2
@@ -21,16 +22,25 @@ TZ = ZoneInfo("Africa/Lagos")
 API = f"https://api.telegram.org/bot{TOKEN}"
 LIMIT = 20 * 1024 * 1024
 
+POOL = ThreadedConnectionPool(1, 8, DB, keepalives=1, keepalives_idle=30)
+HTTP = requests.Session()
+CTX = threading.local()     # which message was tapped, per request
+
 def q(sql, args=(), one=False):
-    conn = psycopg2.connect(DB)
-    try:
-        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, args)
-            if cur.description is None:
-                return None
-            return cur.fetchone() if one else cur.fetchall()
-    finally:
-        conn.close()
+    for attempt in (1, 2):
+        conn, broken = POOL.getconn(), False
+        try:
+            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(sql, args)
+                if cur.description is None:
+                    return None
+                return cur.fetchone() if one else cur.fetchall()
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            broken = True
+            if attempt == 2:
+                raise
+        finally:
+            POOL.putconn(conn, close=broken)
 
 def init_db():
     q("""
@@ -64,9 +74,9 @@ def clear(uid):
 
 def api(method, files=None, **data):
     if files:
-        r = requests.post(f"{API}/{method}", data=data, files=files, timeout=60)
+        r = HTTP.post(f"{API}/{method}", data=data, files=files, timeout=60)
     else:
-        r = requests.post(f"{API}/{method}", json=data, timeout=20)
+        r = HTTP.post(f"{API}/{method}", json=data, timeout=20)
     return r.json()
 
 def say(chat, text, buttons=None):
@@ -75,6 +85,10 @@ def say(chat, text, buttons=None):
     if buttons:
         extra["reply_markup"] = {"inline_keyboard": [
             [{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+    tapped, CTX.tapped = getattr(CTX, "tapped", None), None
+    if tapped and api("editMessageText", chat_id=chat, message_id=tapped,
+                      text=text[:4000], **extra).get("ok"):
+        return      # update the tapped message instead of piling up new ones
     api("sendMessage", chat_id=chat, text=text[:4000], **extra)
 
 def send_file(chat, name, content, caption=""):
@@ -174,19 +188,39 @@ FORMATS = {"PDF": (".pdf",), "DOCX": (".docx",), "IMAGE": (".jpg", ".jpeg", ".pn
 SHEET = ["Title", "Instructions", "Format", "Filter", "Deadline"]
 MARKS = ["SubmissionID", "Name", "Time", "File", "Score", "Comment"]
 
+NAV = {"📚 Assignments": "find", "🧾 My work": "work", "🔄 Convert a file": "convert",
+       "📊 Make Excel": "sheet", "➕ New assignment": "create", "🗂 My class": "mine",
+       "⬆ Upload many": "bulk", "❓ Help": "help"}
+HOME = [("🏠 Menu", "cancel")]
+HELP = ("Here is what I can do:\n\n"
+        "📚 Assignments: find your task and send your work\n"
+        "🧾 My work: see what you've submitted and your scores\n"
+        "🔄 Convert a file: or just send me a photo, PDF or Word file\n"
+        "📊 Make Excel: type a list, get a spreadsheet\n\n"
+        "Have a code like BIO-1234? Just type it.")
+
 def menu(chat, uid):
-    rows = [[("📚 Find assignment", "find"), ("🔄 Convert", "convert")], [("📊 Make a sheet", "sheet")]]
-    if is_admin(uid):
-        rows += [[("➕ Create assignment", "create"), ("🗂 My assignments", "mine")],
-                 [("⬆ Bulk upload", "bulk")]]
-    say(chat, "What would you like to do?", rows)
+    keys = list(NAV) if is_admin(uid) else [k for k, v in NAV.items() if v not in ("create", "mine", "bulk")]
+    CTX.tapped = None
+    api("sendMessage", chat_id=chat, text="What would you like to do? Tap a button below 👇",
+        reply_markup={"keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)],
+                      "resize_keyboard": True, "is_persistent": True})
 
 def stamp(dt):
     return dt.astimezone(TZ).strftime("%d %b %Y, %H:%M")
 
 def parse_date(v):
     if not isinstance(v, datetime):
-        v = datetime.strptime(str(v).strip(), "%Y-%m-%d %H:%M")
+        for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%Y %I%p", "%d/%m/%Y"):
+            try:
+                text, v = v, datetime.strptime(str(v).strip(), fmt)
+                if fmt == "%d/%m/%Y":
+                    v = v.replace(hour=23, minute=59)
+                break
+            except ValueError:
+                pass
+        else:
+            raise ValueError("I couldn't read that date. Try 20/12/2026 5pm.")
     v = v.replace(tzinfo=TZ)
     if v <= datetime.now(TZ):
         raise ValueError("The deadline must be in the future.")
@@ -216,22 +250,26 @@ def publish(uid, a):
         except psycopg2.errors.UniqueViolation:
             continue
 
-ASK = {"title": "Title?", "content": "Instructions?", "format": "Which format?",
-       "tag": "Filter tag? Tap one or type a new one.",
-       "deadline": "Deadline? Tap one or type YYYY-MM-DD HH:MM"}
+ASK = {"title": "What is the assignment called?\nExample: Cell structure essay",
+       "content": "What should students do?",
+       "format": "What kind of file should they send?",
+       "tag": "Which course or class is it for? Tap one or type it.\nExample: BIO101",
+       "deadline": "When is it due? Tap one or type a date, like 20/12/2026 5pm"}
 ORDER = list(ASK)
 
 def ask(chat, uid, step, data):
     set_session(uid, "new:" + step, data)
     rows = []
     if step == "format":
-        rows = [[(f, "val:" + f) for f in FORMATS]]
+        rows = [[("PDF", "val:PDF"), ("Word", "val:DOCX")], [("Picture", "val:IMAGE"), ("Any file", "val:ANY")]]
     if step == "tag":
         rows = [[(r["tag"], "val:" + r["tag"])] for r in
                 q("SELECT DISTINCT tag FROM assignments WHERE created_by=%s LIMIT 6", (uid,))]
     if step == "deadline":
-        rows = [[("Tomorrow", "days:1"), ("1 week", "days:7")]]
-    say(chat, ASK[step], rows + [CANCEL])
+        rows = [[("Tomorrow", "days:1"), ("In 3 days", "days:3"), ("In 1 week", "days:7")]]
+    n = ORDER.index(step)
+    nav = ([("⬅ Back", "back")] if n else []) + CANCEL
+    say(chat, f"Step {n + 1} of 5\n{ASK[step]}", rows + [nav])
 
 def wizard(chat, uid, step, data, value):
     if step == "format" and value.upper() not in FORMATS:
@@ -258,8 +296,23 @@ def find(chat, term):
 def open_assignment(aid):
     a = q("SELECT * FROM assignments WHERE id=%s", (aid,), True)
     if not a or a["closed"] or a["deadline"] <= datetime.now(TZ):
-        raise ValueError("Submissions are closed.")
+        raise ValueError("Submissions for this assignment are closed.")
     return a
+
+def show(chat, aid):
+    a = open_assignment(aid)
+    say(chat, f"📌 {a['title']}  ({a['code']})\n\n{a['content']}\n\n"
+              f"Send: {a['format'] if a['format'] != 'ANY' else 'any file'}\nDue: {stamp(a['deadline'])}",
+        [[("📤 Submit my work", f"submit:{aid}")], HOME])
+
+def by_code(chat, code):
+    a = q("SELECT id FROM assignments WHERE code=%s", (code.upper(),), True)
+    if not a:
+        raise ValueError("I can't find that code. Check it and try again.")
+    show(chat, a["id"])
+
+def share(code):
+    return f"\n\nSend students this link:\nhttps://t.me/{BOTNAME}?start={code}"
 
 def record(chat, uid, name, a, file_id, file_name):
     q("""INSERT INTO submissions(assignment_id,student_id,name,file_id,file_name)
@@ -287,7 +340,8 @@ def offer(chat, uid, f):
     say(chat, f"What should I do with {f['name']}?", rows + [CANCEL])
 
 def convert(chat, uid, name, data, action, pages=None):
-    say(chat, "Working…")
+    say(chat, "⏳ Working on it. Big files can take a minute…")
+    api("sendChatAction", chat_id=chat, action="upload_document")
     blobs = [download(f["id"]) for f in data["files"]]
     if action == "img":
         out, new = images_to_pdf(blobs), "images.pdf"
@@ -306,7 +360,7 @@ def convert(chat, uid, name, data, action, pages=None):
     if a:
         record(chat, uid, name, a, sent["document"]["file_id"], new)
     else:
-        say(chat, "Done.", [[("Convert another", "convert")]])
+        say(chat, "✅ Done! Your file is above.", [[("🔄 Convert another", "convert")], HOME])
 
 def got_file(chat, uid, name, f, caption):
     step, data = get_session(uid)
@@ -375,7 +429,17 @@ def on_button(chat, uid, name, key):
     action, _, arg = key.partition(":")
     if action in ("create", "mine", "bulk", "publish", "bulkgo", "marksgo") and not is_admin(uid):
         return say(chat, "Only teachers can do that.")
-    if action == "cancel":
+    if action == "help":
+        say(chat, HELP)
+    elif action == "work":
+        rows = q("""SELECT a.code, a.title, s.score FROM submissions s JOIN assignments a
+                    ON a.id=s.assignment_id WHERE s.student_id=%s ORDER BY s.id DESC LIMIT 10""", (uid,))
+        say(chat, "\n".join(f"✅ {r['code']} {r['title']}: "
+                            f"{'score ' + r['score'] if r['score'] else 'not marked yet'}" for r in rows)
+            or "You haven't submitted anything yet.", [[("📚 Find an assignment", "find")]])
+    elif action == "back" and step and step.startswith("new:"):
+        ask(chat, uid, ORDER[max(ORDER.index(step[4:]) - 1, 0)], data)
+    elif action == "cancel":
         clear(uid)
         menu(chat, uid)
     elif action == "create":
@@ -389,7 +453,7 @@ def on_button(chat, uid, name, key):
         code = publish(uid, check({**data, "deadline": datetime.fromisoformat(data["deadline"])
                                    .astimezone(TZ).strftime("%Y-%m-%d %H:%M")}))
         clear(uid)
-        say(chat, f"Published. Code: {code}")
+        say(chat, f"✅ Published!\nCode: {code}" + share(code), [HOME])
     elif action == "find":
         set_session(uid, "find", {})
         tags = q("SELECT DISTINCT tag FROM assignments WHERE NOT closed AND deadline>now() LIMIT 8")
@@ -398,9 +462,7 @@ def on_button(chat, uid, name, key):
     elif action == "tag":
         find(chat, arg)
     elif action == "view":
-        a = open_assignment(int(arg))
-        say(chat, f"{a['code']}: {a['title']}\n{a['content']}\nFormat: {a['format']}\n"
-                  f"Deadline: {stamp(a['deadline'])}", [[("Submit", f"submit:{a['id']}")], CANCEL])
+        show(chat, int(arg))
     elif action == "submit":
         set_session(uid, "submit", {"aid": int(arg)})
         say(chat, "Send your file now.", [CANCEL])
@@ -477,7 +539,7 @@ def on_button(chat, uid, name, key):
                 sent += bool(r.get("ok"))
         say(chat, f"Sent {sent} of {len(data['rows'])}.")
     else:
-        say(chat, "That button has expired. Send /start.")
+        menu(chat, uid)
 
 def on_message(chat, uid, name, m):
     text = m.get("text", "").strip()
@@ -491,6 +553,14 @@ def on_message(chat, uid, name, m):
                         m.get("caption", "").strip())
     step, data = get_session(uid)
     low = text.lower()
+    cmd = low.lstrip("/")
+    if text in NAV or cmd in ("find", "convert", "sheet", "create", "help"):
+        clear(uid)
+        return on_button(chat, uid, name, NAV.get(text, cmd))
+    if low.startswith("/start "):
+        return by_code(chat, text.split()[1])
+    if len(low) <= 12 and low[-5:-4] == "-" and low[-4:].isdigit() and not step:
+        return by_code(chat, text)
     if low in ("/start", "/cancel"):
         clear(uid)
         menu(chat, uid)
@@ -530,6 +600,11 @@ init_db()
 api("setWebhook", url=os.environ["BASE_URL"].rstrip("/") + "/webhook",
     secret_token=HOOK_SECRET, allowed_updates=["message", "callback_query"])
 
+BOTNAME = api("getMe")["result"]["username"]
+api("setMyCommands", commands=[{"command": c, "description": d} for c, d in [
+    ("start", "Open the menu"), ("find", "Find an assignment"), ("convert", "Convert a file"),
+    ("sheet", "Make an Excel sheet"), ("help", "How to use this bot")]])
+
 def same(a, b):
     return hmac.compare_digest(a.encode(), b.encode())
 
@@ -550,6 +625,7 @@ def webhook():
     try:
         q("""INSERT INTO users VALUES(%s,%s,%s) ON CONFLICT(id) DO UPDATE
              SET name=EXCLUDED.name, username=EXCLUDED.username""", (uid, name, user.get("username")))
+        CTX.tapped = m["message_id"] if cb else None
         if cb:
             api("answerCallbackQuery", callback_query_id=cb["id"])
             on_button(chat, uid, name, cb["data"])
