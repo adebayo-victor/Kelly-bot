@@ -1,518 +1,613 @@
-import os
-import datetime
-import requests
-import psycopg2
-from flask import Flask, render_template_string, request, jsonify, redirect, url_for
+"""Assignment and file bot."""
+import hmac, io, os, random, subprocess, tempfile, time, zipfile
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import requests, psycopg2
+from psycopg2.extras import RealDictCursor, Json
 from dotenv import load_dotenv
+from flask import Flask, request, session, redirect, render_template_string, abort
+from PIL import Image, ImageOps
+from pypdf import PdfReader, PdfWriter
+import pypdfium2 as pdfium
+from pdf2docx import Converter
+from openpyxl import Workbook, load_workbook
 
+# ===== CONFIG, DATABASE, TELEGRAM =====
 load_dotenv()
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+OWNER = os.getenv("TELEGRAM_ADMIN_ID", "")
+DB = os.environ["DATABASE_URL"]
+TZ = ZoneInfo("Africa/Lagos")
+API = f"https://api.telegram.org/bot{TOKEN}"
+LIMIT = 20 * 1024 * 1024
 
-app = Flask(__name__)
-
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ENV_ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
-RAW_VERCEL_URL = os.getenv("RAW_VERCEL_URL", "")
-DATABASE_URL = os.getenv("DATABASE_URL")
-
-if RAW_VERCEL_URL:
-    BASE_URL = RAW_VERCEL_URL if RAW_VERCEL_URL.startswith("http") else f"https://{RAW_VERCEL_URL}"
-    WEBHOOK_URL = f"{BASE_URL.rstrip('/')}/webhook"
-else:
-    WEBHOOK_URL = "Not configured (Missing VERCEL_URL)"
-
-def get_db_connection():
-    if not DATABASE_URL:
-        return None
+def q(sql, args=(), one=False):
+    conn = psycopg2.connect(DB)
     try:
-        conn = psycopg2.connect(DATABASE_URL, sslmode='require')
-        return conn
-    except Exception as e:
-        print(f"❌ Database Connection Error: {e}")
-        return None
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, args)
+            if cur.description is None:
+                return None
+            return cur.fetchone() if one else cur.fetchall()
+    finally:
+        conn.close()
 
 def init_db():
-    conn = get_db_connection()
-    if conn:
-        try:
-            cur = conn.cursor()
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS telegram_messages (
-                    id SERIAL PRIMARY KEY,
-                    timestamp VARCHAR(20),
-                    user_id BIGINT,
-                    name VARCHAR(100),
-                    username VARCHAR(100),
-                    text TEXT
-                );
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS assignments (
-                    id SERIAL PRIMARY KEY,
-                    assignment_code VARCHAR(30) UNIQUE NOT NULL, 
-                    title TEXT NOT NULL,
-                    content TEXT,                        
-                    submission_format VARCHAR(20) NOT NULL,      
-                    filter_tag VARCHAR(50) NOT NULL,             
-                    deadline TIMESTAMP NOT NULL,                 
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS submissions (
-                    id SERIAL PRIMARY KEY,
-                    assignment_code VARCHAR(30) REFERENCES assignments(assignment_code),
-                    student_id BIGINT NOT NULL,
-                    student_name VARCHAR(100),
-                    file_info TEXT,
-                    submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-            """)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS admin_id (
-                    id SERIAL PRIMARY KEY,
-                    telegram_user_id BIGINT UNIQUE,
-                    name VARCHAR(100),
-                    added_at VARCHAR(20)
-                );
-            """)
-            conn.commit()
-            cur.close()
-            conn.close()
-            print("✅ All DB tables verified/created successfully.")
-        except Exception as e:
-            print(f"❌ Table Init Error: {e}")
+    q("""
+    CREATE TABLE IF NOT EXISTS users(id BIGINT PRIMARY KEY, name TEXT, username TEXT);
+    CREATE TABLE IF NOT EXISTS admins(user_id BIGINT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS sessions(user_id BIGINT PRIMARY KEY, step TEXT, data JSONB);
+    CREATE TABLE IF NOT EXISTS updates(id BIGINT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS failures(at TIMESTAMPTZ DEFAULT now(), what TEXT, error TEXT);
+    CREATE TABLE IF NOT EXISTS assignments(id SERIAL PRIMARY KEY, code TEXT UNIQUE, title TEXT,
+      content TEXT, format TEXT, tag TEXT, deadline TIMESTAMPTZ, created_by BIGINT,
+      closed BOOLEAN DEFAULT FALSE);
+    CREATE TABLE IF NOT EXISTS submissions(id SERIAL PRIMARY KEY,
+      assignment_id INT REFERENCES assignments(id), student_id BIGINT, name TEXT, file_id TEXT,
+      file_name TEXT, submitted_at TIMESTAMPTZ DEFAULT now(), score TEXT, comment TEXT,
+      UNIQUE(assignment_id, student_id));
+    """)
 
-def auto_set_webhook():
-    if BOT_TOKEN and RAW_VERCEL_URL and "Not configured" not in WEBHOOK_URL:
-        try:
-            api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook"
-            requests.get(api_url, params={"url": WEBHOOK_URL}, timeout=5)
-            print("✅ Webhook automatically registered successfully!")
-        except Exception as e:
-            print(f"❌ Webhook auto-register error: {e}")
+def is_admin(uid):
+    return str(uid) == OWNER or bool(q("SELECT 1 FROM admins WHERE user_id=%s", (uid,), True))
 
+def get_session(uid):
+    s = q("SELECT step, data FROM sessions WHERE user_id=%s", (uid,), True)
+    return (s["step"], s["data"]) if s else (None, {})
+
+def set_session(uid, step, data):
+    q("""INSERT INTO sessions VALUES(%s,%s,%s) ON CONFLICT(user_id)
+         DO UPDATE SET step=EXCLUDED.step, data=EXCLUDED.data""", (uid, step, Json(data)))
+
+def clear(uid):
+    q("DELETE FROM sessions WHERE user_id=%s", (uid,))
+
+def api(method, files=None, **data):
+    if files:
+        r = requests.post(f"{API}/{method}", data=data, files=files, timeout=60)
+    else:
+        r = requests.post(f"{API}/{method}", json=data, timeout=20)
+    return r.json()
+
+def say(chat, text, buttons=None):
+    """buttons: rows of (label, callback_data)"""
+    extra = {}
+    if buttons:
+        extra["reply_markup"] = {"inline_keyboard": [
+            [{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+    api("sendMessage", chat_id=chat, text=text[:4000], **extra)
+
+def send_file(chat, name, content, caption=""):
+    r = api("sendDocument", files={"document": (name, content)}, chat_id=chat, caption=caption)
+    if not r.get("ok"):
+        raise RuntimeError(r.get("description"))
+    return r["result"]
+
+def download(file_id):
+    r = api("getFile", file_id=file_id)
+    if not r.get("ok"):
+        raise ValueError("I can only fetch files up to 20 MB.")
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{r['result']['file_path']}"
+    return requests.get(url, timeout=60).content
+
+# ===== FILE CONVERSION AND EXCEL =====
+def images_to_pdf(blobs):
+    pages = [ImageOps.exif_transpose(Image.open(io.BytesIO(b))).convert("RGB") for b in blobs]
+    out = io.BytesIO()
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:])
+    return out.getvalue()
+
+def _write(writer):
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+def merge(blobs):
+    w = PdfWriter()
+    for b in blobs:
+        w.append(io.BytesIO(b))
+    return _write(w)
+
+def split(blob, pages):
+    reader = PdfReader(io.BytesIO(blob))
+    a, _, b = pages.replace(" ", "").partition("-")
+    a, b = int(a), int(b or a)
+    if not 1 <= a <= b <= len(reader.pages):
+        raise ValueError(f"Pick pages between 1 and {len(reader.pages)}.")
+    w = PdfWriter()
+    for i in range(a - 1, b):
+        w.add_page(reader.pages[i])
+    return _write(w)
+
+def pdf_to_images(blob):
+    doc = pdfium.PdfDocument(blob)
+    if len(doc) > 30:
+        raise ValueError("Limit is 30 pages. Split the PDF first.")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for i in range(len(doc)):
+            img = io.BytesIO()
+            doc[i].render(scale=2).to_pil().save(img, "PNG")
+            z.writestr(f"page_{i + 1}.png", img.getvalue())
+    return out.getvalue()
+
+def office(blob, kind):
+    """kind: 'to_docx' (from PDF) or 'to_pdf' (from DOCX)."""
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in.pdf" if kind == "to_docx" else "in.docx")
+        dst = os.path.join(d, "in.docx" if kind == "to_docx" else "in.pdf")
+        with open(src, "wb") as f:
+            f.write(blob)
+        if kind == "to_docx":
+            cv = Converter(src)
+            cv.convert(dst)
+            cv.close()
+        else:
+            subprocess.run(["soffice", f"-env:UserInstallation=file://{d}/profile", "--headless",
+                            "--convert-to", "pdf", "--outdir", d, src], check=True, timeout=120)
+        with open(dst, "rb") as f:
+            return f.read()
+
+def make_xlsx(rows):
+    wb = Workbook()
+    ws = wb.active
+    for row in rows:
+        ws.append(list(row))
+    for row in ws.iter_rows():
+        for c in row:
+            if c.data_type == "f":      # never run typed text as a formula
+                c.data_type = "s"
+    for col in ws.columns:
+        ws.column_dimensions[col[0].column_letter].width = 20
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+def read_xlsx(blob):
+    ws = load_workbook(io.BytesIO(blob), data_only=True).active
+    rows = [list(r) for r in ws.iter_rows(values_only=True) if any(v is not None for v in r)]
+    return (rows[0], rows[1:]) if rows else ([], [])
+
+# ===== BOT FLOWS =====
+CANCEL = [("✖ Cancel", "cancel")]
+FORMATS = {"PDF": (".pdf",), "DOCX": (".docx",), "IMAGE": (".jpg", ".jpeg", ".png"), "ANY": ("",)}
+SHEET = ["Title", "Instructions", "Format", "Filter", "Deadline"]
+MARKS = ["SubmissionID", "Name", "Time", "File", "Score", "Comment"]
+
+def menu(chat, uid):
+    rows = [[("📚 Find assignment", "find"), ("🔄 Convert", "convert")], [("📊 Make a sheet", "sheet")]]
+    if is_admin(uid):
+        rows += [[("➕ Create assignment", "create"), ("🗂 My assignments", "mine")],
+                 [("⬆ Bulk upload", "bulk")]]
+    say(chat, "What would you like to do?", rows)
+
+def stamp(dt):
+    return dt.astimezone(TZ).strftime("%d %b %Y, %H:%M")
+
+def parse_date(v):
+    if not isinstance(v, datetime):
+        v = datetime.strptime(str(v).strip(), "%Y-%m-%d %H:%M")
+    v = v.replace(tzinfo=TZ)
+    if v <= datetime.now(TZ):
+        raise ValueError("The deadline must be in the future.")
+    return v
+
+def check(a):
+    """Validate and normalise one assignment dict."""
+    a = {k: v if k == "deadline" else str(v or "").strip() for k, v in a.items()}
+    a["format"] = a["format"].upper()
+    if not a["title"] or not a["content"]:
+        raise ValueError("Title and instructions are required.")
+    if a["format"] not in FORMATS:
+        raise ValueError("Format must be PDF, DOCX, IMAGE or ANY.")
+    if not a["tag"] or len(a["tag"].encode()) > 40:
+        raise ValueError("Filter must be 1 to 40 characters.")
+    a["deadline"] = parse_date(a["deadline"]).isoformat()
+    return a
+
+def publish(uid, a):
+    while True:
+        code = f"{a['tag'][:3].upper()}-{random.randint(1000, 9999)}"
+        try:
+            q("""INSERT INTO assignments(code,title,content,format,tag,deadline,created_by)
+                 VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+              (code, a["title"], a["content"], a["format"], a["tag"], a["deadline"], uid))
+            return code
+        except psycopg2.errors.UniqueViolation:
+            continue
+
+ASK = {"title": "Title?", "content": "Instructions?", "format": "Which format?",
+       "tag": "Filter tag? Tap one or type a new one.",
+       "deadline": "Deadline? Tap one or type YYYY-MM-DD HH:MM"}
+ORDER = list(ASK)
+
+def ask(chat, uid, step, data):
+    set_session(uid, "new:" + step, data)
+    rows = []
+    if step == "format":
+        rows = [[(f, "val:" + f) for f in FORMATS]]
+    if step == "tag":
+        rows = [[(r["tag"], "val:" + r["tag"])] for r in
+                q("SELECT DISTINCT tag FROM assignments WHERE created_by=%s LIMIT 6", (uid,))]
+    if step == "deadline":
+        rows = [[("Tomorrow", "days:1"), ("1 week", "days:7")]]
+    say(chat, ASK[step], rows + [CANCEL])
+
+def wizard(chat, uid, step, data, value):
+    if step == "format" and value.upper() not in FORMATS:
+        return ask(chat, uid, step, data)
+    if step == "tag" and not 0 < len(value.encode()) <= 40:
+        return say(chat, "Use 1 to 40 characters.", [CANCEL])
+    data[step] = parse_date(value).isoformat() if step == "deadline" and "T" not in value else value
+    if step != ORDER[-1]:
+        return ask(chat, uid, ORDER[ORDER.index(step) + 1], data)
+    preview(chat, uid, data)
+
+def preview(chat, uid, a):
+    set_session(uid, "preview", a)
+    say(chat, f"{a['title']}\n{a['content']}\nFormat: {a['format']}\nFilter: {a['tag']}\n"
+              f"Deadline: {stamp(datetime.fromisoformat(a['deadline']))}",
+        [[("✅ Publish", "publish"), ("✏ Start over", "create")], CANCEL])
+
+def find(chat, term):
+    rows = q("""SELECT id, code, title FROM assignments WHERE tag ILIKE %s AND NOT closed
+                AND deadline > now() ORDER BY deadline LIMIT 10""", (f"%{term}%",))
+    say(chat, "Open assignments:" if rows else "No open assignments match. Try another filter.",
+        [[(f"{r['code']}  {r['title'][:30]}", f"view:{r['id']}")] for r in rows] + [CANCEL])
+
+def open_assignment(aid):
+    a = q("SELECT * FROM assignments WHERE id=%s", (aid,), True)
+    if not a or a["closed"] or a["deadline"] <= datetime.now(TZ):
+        raise ValueError("Submissions are closed.")
+    return a
+
+def record(chat, uid, name, a, file_id, file_name):
+    q("""INSERT INTO submissions(assignment_id,student_id,name,file_id,file_name)
+         VALUES(%s,%s,%s,%s,%s) ON CONFLICT(assignment_id,student_id) DO UPDATE SET
+         file_id=EXCLUDED.file_id, file_name=EXCLUDED.file_name, submitted_at=now(),
+         score=NULL, comment=NULL""", (a["id"], uid, name, file_id, file_name))
+    clear(uid)
+    say(chat, f"✅ Received {file_name} for {a['code']} at {stamp(datetime.now(TZ))}.")
+
+def kind_of(name):
+    n = name.lower()
+    for kind, exts in (("image", FORMATS["IMAGE"]), ("pdf", (".pdf",)), ("docx", (".docx",))):
+        if n.endswith(exts):
+            return kind
+
+def offer(chat, uid, f):
+    kind = kind_of(f["name"])
+    if not kind:
+        return say(chat, "That file type isn't supported yet.")
+    set_session(uid, "convert", {"kind": kind, "files": [f]})
+    rows = {"image": [[("Make PDF", "do:img"), ("Add more images", "more")]],
+            "pdf": [[("To Word", "do:to_docx"), ("To images", "do:pages")],
+                    [("Merge", "more"), ("Split", "split")]],
+            "docx": [[("To PDF", "do:to_pdf")]]}[kind]
+    say(chat, f"What should I do with {f['name']}?", rows + [CANCEL])
+
+def convert(chat, uid, name, data, action, pages=None):
+    say(chat, "Working…")
+    blobs = [download(f["id"]) for f in data["files"]]
+    if action == "img":
+        out, new = images_to_pdf(blobs), "images.pdf"
+    elif action == "merge":
+        out, new = merge(blobs), "merged.pdf"
+    elif action == "split":
+        out, new = split(blobs[0], pages), "split.pdf"
+    elif action == "pages":
+        out, new = pdf_to_images(blobs[0]), "pages.zip"
+    else:
+        out = office(blobs[0], action)
+        new = "converted." + ("docx" if action == "to_docx" else "pdf")
+    a = open_assignment(data["submit"]) if data.get("submit") else None
+    sent = send_file(chat, new, out)
+    clear(uid)
+    if a:
+        record(chat, uid, name, a, sent["document"]["file_id"], new)
+    else:
+        say(chat, "Done.", [[("Convert another", "convert")]])
+
+def got_file(chat, uid, name, f, caption):
+    step, data = get_session(uid)
+    if caption.lower().startswith("/submit"):
+        code = caption.split()[-1].upper()
+        a = q("SELECT id FROM assignments WHERE code=%s", (code,), True)
+        if not a:
+            return say(chat, "I can't find that code.")
+        step, data = "submit", {"aid": a["id"]}
+    if step == "submit":
+        a = open_assignment(data["aid"])
+        if f["name"].lower().endswith(FORMATS[a["format"]]):
+            return record(chat, uid, name, a, f["id"], f["name"])
+        rows = [CANCEL]
+        if a["format"] == "PDF" and kind_of(f["name"]) in ("image", "docx"):
+            set_session(uid, "fix", {"aid": a["id"], "file": f})
+            rows.insert(0, [("Convert and submit", "fix")])
+        return say(chat, f"This needs {a['format']}. Send another file.", rows)
+    if step == "more":
+        if kind_of(f["name"]) != data["kind"] or len(data["files"]) >= 10:
+            return say(chat, "Send the same file type, 10 files at most.")
+        data["files"].append(f)
+        set_session(uid, "more", data)
+        return say(chat, f"{len(data['files'])} files so far.", [[("Done", "done")], CANCEL])
+    if step in ("bulk", "marks"):
+        header, rows = read_xlsx(download(f["id"]))
+        if step == "bulk":
+            return bulk(chat, uid, header, rows)
+        return marks(chat, uid, data["aid"], header, rows)
+    offer(chat, uid, f)
+
+def bulk(chat, uid, header, rows):
+    if header[:5] != SHEET:
+        raise ValueError("Use the template's column names.")
+    good, bad = [], []
+    for n, r in enumerate(rows[:100], 2):
+        try:
+            r = (r + [None] * 5)[:5]
+            good.append(check(dict(zip(["title", "content", "format", "tag", "deadline"], r))))
+        except ValueError as e:
+            bad.append(f"Row {n}: {e}")
+    set_session(uid, "bulk_ok", {"rows": good})
+    say(chat, f"{len(good)} ready, {len(bad)} with errors.\n" + "\n".join(bad[:15]),
+        ([[("Publish valid", "bulkgo")]] if good else []) + [CANCEL])
+
+def marks(chat, uid, aid, header, rows):
+    if header[:6] != MARKS:
+        raise ValueError("Upload the marksheet you exported.")
+    ids = {r["id"] for r in q("SELECT id FROM submissions WHERE assignment_id=%s", (aid,))}
+    found = []
+    for r in rows:
+        r = (r + [None] * 6)[:6]
+        if r[0] in ids and r[4] is not None:
+            found.append([r[0], str(r[4]), str(r[5] or "")])
+    set_session(uid, "marks_ok", {"aid": aid, "rows": found})
+    say(chat, f"{len(found)} results ready.", [[("Send", "marksgo")], CANCEL])
+
+def owned(uid, aid):
+    a = q("SELECT * FROM assignments WHERE id=%s AND created_by=%s", (aid, uid), True)
+    if not a or not is_admin(uid):
+        raise ValueError("That isn't your assignment.")
+    return a
+
+def on_button(chat, uid, name, key):
+    step, data = get_session(uid)
+    action, _, arg = key.partition(":")
+    if action in ("create", "mine", "bulk", "publish", "bulkgo", "marksgo") and not is_admin(uid):
+        return say(chat, "Only teachers can do that.")
+    if action == "cancel":
+        clear(uid)
+        menu(chat, uid)
+    elif action == "create":
+        ask(chat, uid, "title", {})
+    elif action in ("val", "days") and step and step.startswith("new:"):
+        value = arg
+        if action == "days":
+            value = (datetime.now(TZ) + timedelta(days=int(arg))).isoformat()
+        wizard(chat, uid, step[4:], data, value)
+    elif action == "publish" and step == "preview":
+        code = publish(uid, check({**data, "deadline": datetime.fromisoformat(data["deadline"])
+                                   .astimezone(TZ).strftime("%Y-%m-%d %H:%M")}))
+        clear(uid)
+        say(chat, f"Published. Code: {code}")
+    elif action == "find":
+        set_session(uid, "find", {})
+        tags = q("SELECT DISTINCT tag FROM assignments WHERE NOT closed AND deadline>now() LIMIT 8")
+        say(chat, "Tap a filter or type one.",
+            [[(t["tag"], "tag:" + t["tag"])] for t in tags] + [CANCEL])
+    elif action == "tag":
+        find(chat, arg)
+    elif action == "view":
+        a = open_assignment(int(arg))
+        say(chat, f"{a['code']}: {a['title']}\n{a['content']}\nFormat: {a['format']}\n"
+                  f"Deadline: {stamp(a['deadline'])}", [[("Submit", f"submit:{a['id']}")], CANCEL])
+    elif action == "submit":
+        set_session(uid, "submit", {"aid": int(arg)})
+        say(chat, "Send your file now.", [CANCEL])
+    elif action == "fix" and step == "fix":
+        f = data["file"]
+        convert(chat, uid, name, {"files": [f], "submit": data["aid"]},
+                "img" if kind_of(f["name"]) == "image" else "to_pdf")
+    elif action == "convert":
+        clear(uid)
+        say(chat, "Send me an image, PDF or DOCX.", [CANCEL])
+    elif action == "more" and step == "convert":
+        set_session(uid, "more", data)
+        say(chat, "Send the other files, then tap Done.", [[("Done", "done")], CANCEL])
+    elif action == "done" and step == "more":
+        convert(chat, uid, name, data, "img" if data["kind"] == "image" else "merge")
+    elif action == "do" and step == "convert":
+        convert(chat, uid, name, data, arg)
+    elif action == "split" and step == "convert":
+        set_session(uid, "split", data)
+        say(chat, "Which pages? For example 2-5", [CANCEL])
+    elif action == "sheet":
+        set_session(uid, "sheet", {})
+        say(chat, "Type rows, separating cells with |\nName | Score\nAda | 78", [CANCEL])
+    elif action == "makesheet" and step == "sheet_ok":
+        send_file(chat, "sheet.xlsx", make_xlsx(data["rows"]))
+        clear(uid)
+    elif action == "bulk":
+        set_session(uid, "bulk", {})
+        send_file(chat, "template.xlsx", make_xlsx([SHEET]),
+                  "Fill this in and send it back. Deadline: YYYY-MM-DD HH:MM")
+    elif action == "bulkgo" and step == "bulk_ok":
+        clear(uid)
+        codes = [f"{publish(uid, a)}  {a['title']}" for a in data["rows"]]
+        say(chat, "Published:\n" + "\n".join(codes))
+    elif action == "mine":
+        rows = q("SELECT id,code,title FROM assignments WHERE created_by=%s ORDER BY id DESC LIMIT 15", (uid,))
+        say(chat, "Your assignments:" if rows else "You have none yet.",
+            [[(f"{r['code']}  {r['title'][:30]}", f"own:{r['id']}")] for r in rows] + [CANCEL])
+    elif action == "own":
+        a = owned(uid, int(arg))
+        n = q("SELECT count(*) n FROM submissions WHERE assignment_id=%s", (a["id"],), True)["n"]
+        i = a["id"]
+        say(chat, f"{a['code']}: {n} submissions{' (closed)' if a['closed'] else ''}",
+            [[("Export marksheet", f"export:{i}"), ("Get files", f"get:{i}")],
+             [("Return results", f"marks:{i}"), ("Close", f"close:{i}")], CANCEL])
+    elif action in ("export", "get", "marks", "close"):
+        a = owned(uid, int(arg))
+        subs = q("SELECT * FROM submissions WHERE assignment_id=%s ORDER BY name", (a["id"],))
+        if action == "export":
+            rows = [[s["id"], s["name"], stamp(s["submitted_at"]), s["file_name"],
+                     s["score"], s["comment"]] for s in subs]
+            send_file(chat, f"{a['code']}.xlsx", make_xlsx([MARKS] + rows))
+        elif action == "get":
+            for s in subs:
+                photo = s["file_name"].startswith("photo_")
+                api("sendPhoto" if photo else "sendDocument", chat_id=chat, caption=s["name"],
+                    **{"photo" if photo else "document": s["file_id"]})
+        elif action == "marks":
+            set_session(uid, "marks", {"aid": a["id"]})
+            say(chat, "Upload the marked sheet.", [CANCEL])
+        else:
+            q("UPDATE assignments SET closed=TRUE WHERE id=%s", (a["id"],))
+            say(chat, "Closed.")
+    elif action == "marksgo" and step == "marks_ok":
+        a = owned(uid, data["aid"])
+        clear(uid)
+        sent = 0
+        for sid, score, comment in data["rows"]:
+            s = q("""UPDATE submissions SET score=%s, comment=%s WHERE id=%s AND assignment_id=%s
+                     RETURNING student_id""", (score, comment, sid, a["id"]), True)
+            if s:
+                r = api("sendMessage", chat_id=s["student_id"],
+                        text=f"{a['code']} result: {score}\n{comment}")
+                sent += bool(r.get("ok"))
+        say(chat, f"Sent {sent} of {len(data['rows'])}.")
+    else:
+        say(chat, "That button has expired. Send /start.")
+
+def on_message(chat, uid, name, m):
+    text = m.get("text", "").strip()
+    doc, photo = m.get("document"), m.get("photo")
+    if doc or photo:
+        item = doc or photo[-1]
+        if item.get("file_size", 0) > LIMIT:
+            return say(chat, "That file is over 20 MB.")
+        fname = doc.get("file_name", "file") if doc else f"photo_{item['file_unique_id']}.jpg"
+        return got_file(chat, uid, name, {"id": item["file_id"], "name": fname},
+                        m.get("caption", "").strip())
+    step, data = get_session(uid)
+    low = text.lower()
+    if low in ("/start", "/cancel"):
+        clear(uid)
+        menu(chat, uid)
+    elif low in ("create assignment", "/create"):
+        on_button(chat, uid, name, "create")
+    elif low.startswith("assignment create|"):
+        parts = text.split("|")[1:]
+        if not is_admin(uid) or len(parts) != 5:
+            return say(chat, "Teachers only: assignment create|title|instructions|format|filter|YYYY-MM-DD HH:MM")
+        preview(chat, uid, check(dict(zip(["title", "content", "format", "tag", "deadline"], parts))))
+    elif low.startswith("assignment/"):
+        find(chat, text.split("/", 1)[1].strip())
+    elif low.startswith("/excel") or step == "sheet":
+        body = text[6:] if low.startswith("/excel") else text
+        rows = [[c.strip() for c in line.split("|")] for line in body.strip().splitlines()]
+        if not rows:
+            return on_button(chat, uid, name, "sheet")
+        set_session(uid, "sheet_ok", {"rows": rows})
+        say(chat, "\n".join(" | ".join(r) for r in rows[:5]) + f"\n\n{len(rows)} rows.",
+            [[("Create", "makesheet"), ("Edit", "sheet")], CANCEL])
+    elif step and step.startswith("new:"):
+        wizard(chat, uid, step[4:], data, text)
+    elif step == "find":
+        find(chat, text)
+    elif step == "split":
+        convert(chat, uid, name, data, "split", text)
+    else:
+        menu(chat, uid)
+
+# ===== WEBHOOK AND DASHBOARD =====
+app = Flask(__name__)
+app.secret_key = os.environ["SECRET_KEY"]
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Strict")
+HOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+PASSWORD = os.environ["DASHBOARD_PASSWORD"]
 init_db()
-auto_set_webhook()
+api("setWebhook", url=os.environ["BASE_URL"].rstrip("/") + "/webhook",
+    secret_token=HOOK_SECRET, allowed_updates=["message", "callback_query"])
 
-def is_user_admin(user_id):
-    if not user_id:
-        return False
-    if ENV_ADMIN_ID and str(user_id) == str(ENV_ADMIN_ID):
-        return True
-    
-    conn = get_db_connection()
-    if conn:
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT id FROM admin_id WHERE telegram_user_id = %s;", (user_id,))
-            res = cur.fetchone()
-            cur.close()
-            conn.close()
-            if res:
-                return True
-        except Exception as e:
-            print(f"❌ Admin check error: {e}")
-    return False
+def same(a, b):
+    return hmac.compare_digest(a.encode(), b.encode())
 
-def check_system_health():
-    health = {"db_status": "Disconnected 🔴", "bot_status": "Disconnected 🔴"}
+@app.post("/webhook")
+def webhook():
+    if not same(request.headers.get("X-Telegram-Bot-Api-Secret-Token", ""), HOOK_SECRET):
+        abort(403)
+    u = request.get_json()
+    if not q("INSERT INTO updates VALUES(%s) ON CONFLICT DO NOTHING RETURNING id", (u["update_id"],), True):
+        return "ok"     # Telegram retried an update we already have
+    cb = u.get("callback_query")
+    m = cb["message"] if cb else u.get("message")
+    if not m or m["chat"]["type"] != "private":
+        return "ok"
+    user = (cb or m)["from"]
+    chat, uid, name = m["chat"]["id"], user["id"], user.get("first_name", "")
+    name = f"{name} {user.get('last_name', '')}".strip()
     try:
-        conn = get_db_connection()
-        if conn:
-            cur = conn.cursor()
-            cur.execute("SELECT 1;")
-            cur.close()
-            conn.close()
-            health["db_status"] = "Connected 🟢 (Operational)"
-    except Exception:
-        pass
+        q("""INSERT INTO users VALUES(%s,%s,%s) ON CONFLICT(id) DO UPDATE
+             SET name=EXCLUDED.name, username=EXCLUDED.username""", (uid, name, user.get("username")))
+        if cb:
+            api("answerCallbackQuery", callback_query_id=cb["id"])
+            on_button(chat, uid, name, cb["data"])
+        else:
+            on_message(chat, uid, name, m)
+    except ValueError as e:
+        say(chat, str(e))
+    except Exception as e:
+        q("INSERT INTO failures(what,error) VALUES(%s,%s)",
+          (f"user {uid}", repr(e).replace(TOKEN, "***")[:500]))
+        say(chat, "That didn't work. Please try again.")
+    return "ok"
 
-    if BOT_TOKEN:
-        try:
-            response = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe", timeout=5)
-            data = response.json()
-            if data.get("ok"):
-                bot_info = data.get("result", {})
-                health["bot_status"] = "Connected 🟢"
-                health["bot_username"] = bot_info.get("username")
-        except Exception:
-            pass
-    return health
+PAGE = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bot monitor</title><style>
+:root{color-scheme:light dark}body{font:15px system-ui;max-width:760px;margin:auto;padding:16px}
+td,th{text-align:left;padding:6px 12px 6px 0;overflow-wrap:anywhere}form{margin:0}</style>
+{% if not logged %}<h1>Bot monitor</h1><form method=post action=/login>
+<input type=password name=password aria-label=Password required> <button>Log in</button></form>
+{% else %}<h1>Bot monitor</h1><p>Webhook errors waiting: {{hook.pending_update_count}}.
+Last error: {{hook.last_error_message or 'none'}}</p>
+<table>{% for k,v in stats.items() %}<tr><th>{{k}}<td>{{v}}{% endfor %}</table>
+<h2>Users</h2><table>{% for u in users %}<tr><td>{{u.name}}<td>{{u.id}}<td>
+<form method=post action=/role><input type=hidden name=csrf value="{{csrf}}">
+<input type=hidden name=id value="{{u.id}}">
+<button name=do value="{{'remove' if u.admin else 'add'}}">{{'Remove admin' if u.admin else 'Make admin'}}</button>
+</form>{% endfor %}</table>
+<h2>Recent failures</h2><table>{% for f in fails %}<tr><td>{{f.at}}<td>{{f.what}}<td>{{f.error}}
+{% else %}<tr><td>No failures recorded.{% endfor %}</table>{% endif %}"""
 
-def send_telegram_message(chat_id, text):
-    if BOT_TOKEN and chat_id:
-        try:
-            url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-            requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=5)
-        except Exception as e:
-            print(f"❌ Send message error: {e}")
-
-DASHBOARD_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Assignment Bot Dashboard</title>
-    <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f7f6; margin: 0; padding: 20px; color: #333; }
-        .container { max-width: 1000px; margin: auto; background: white; padding: 25px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
-        h1 { color: #0088cc; font-size: 24px; margin-top: 0; }
-        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 20px; }
-        .card { background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; padding: 15px; }
-        .card h3 { margin-top: 0; font-size: 15px; color: #495057; border-bottom: 1px solid #dee2e6; padding-bottom: 8px; }
-        .card p { font-size: 13px; margin: 6px 0; }
-        .btn-promote { background: #28a745; color: white; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px; text-decoration: none; display: inline-block;}
-        .btn-promote:hover { background: #218838; }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; font-size: 14px; }
-        th { background-color: #f8f9fa; }
-        tr:hover { background-color: #f1f1f1; }
-        .no-msg { text-align: center; color: #888; padding: 20px; }
-    </style>
-    <meta http-equiv="refresh" content="15">
-</head>
-<body>
-    <div class="container">
-        <h1>🤖 Assignment Bot Dashboard</h1>
-        
-        <div class="grid">
-            <div class="card">
-                <h3>🗄️ Database Status</h3>
-                <p><b>State:</b> {{ health.db_status }}</p>
-            </div>
-            <div class="card">
-                <h3>🤖 Telegram API</h3>
-                <p><b>State:</b> {{ health.bot_status }}</p>
-            </div>
-        </div>
-
-        <h3>👑 Known Users Who Messaged the Bot (Click to Promote)</h3>
-        <table>
-            <thead>
-                <tr>
-                    <th>User ID</th>
-                    <th>Name</th>
-                    <th>Username</th>
-                    <th>Action</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% if known_users %}
-                    {% for u in known_users %}
-                    <tr>
-                        <td><code>{{ u[0] }}</code></td>
-                        <td><b>{{ u[1] }}</b></td>
-                        <td>@{{ u[2] }}</td>
-                        <td>
-                            <form action="/promote" method="POST" style="margin:0;">
-                                <input type="hidden" name="telegram_user_id" value="{{ u[0] }}">
-                                <input type="hidden" name="name" value="{{ u[1] }}">
-                                <button type="submit" class="btn-promote">Promote to Admin 🛡️</button>
-                            </form>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                {% else %}
-                    <tr><td colspan="4" class="no-msg">No users recorded yet. Send a message to your bot!</td></tr>
-                {% endif %}
-            </tbody>
-        </table>
-
-        <h3 style="margin-top:30px;">Current Database Admins</h3>
-        <ul>
-            {% if admins %}
-                {% for adm in admins %}
-                    <li><b>{{ adm[2] }}</b> (ID: <code>{{ adm[1] }}</code>) added on {{ adm[3] }}</li>
-                {% endfor %}
-            {% else %}
-                <li>No extra database admins found (Env fallback active).</li>
-            {% endif %}
-        </ul>
-
-        <h3 style="margin-top:30px;">📚 Active Assignments</h3>
-        <table>
-            <thead>
-                <tr>
-                    <th>Code</th>
-                    <th>Title</th>
-                    <th>Format</th>
-                    <th>Filter Tag</th>
-                    <th>Deadline</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% if assignments %}
-                    {% for asm in assignments %}
-                    <tr>
-                        <td><code>{{ asm[1] }}</code></td>
-                        <td><b>{{ asm[2] }}</b></td>
-                        <td>{{ asm[4] }}</td>
-                        <td>{{ asm[5] }}</td>
-                        <td>{{ asm[6] }}</td>
-                    </tr>
-                    {% endfor %}
-                {% else %}
-                    <tr><td colspan="5" class="no-msg">No assignments created yet.</td></tr>
-                {% endif %}
-            </tbody>
-        </table>
-
-        <h3 style="margin-top:30px;">📥 Student Submissions Log</h3>
-        <table>
-            <thead>
-                <tr>
-                    <th>Code</th>
-                    <th>Student ID</th>
-                    <th>Name</th>
-                    <th>File Info</th>
-                    <th>Time</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% if submissions %}
-                    {% for sub in submissions %}
-                    <tr>
-                        <td><code>{{ sub[1] }}</code></td>
-                        <td>{{ sub[2] }}</td>
-                        <td>{{ sub[3] }}</td>
-                        <td>{{ sub[4] }}</td>
-                        <td>{{ sub[5] }}</td>
-                    </tr>
-                    {% endfor %}
-                {% else %}
-                    <tr><td colspan="5" class="no-msg">No student submissions received yet.</td></tr>
-                {% endif %}
-            </tbody>
-        </table>
-    </div>
-</body>
-</html>
-"""
-
-@app.route("/", methods=["GET"])
+@app.get("/")
 def dashboard():
-    health_data = check_system_health()
-    assignments = []
-    admins = []
-    known_users = []
-    submissions = []
-    
-    conn = get_db_connection()
-    if conn:
-        try:
-            cur = conn.cursor()
-            # Get active assignments
-            cur.execute("SELECT id, assignment_code, title, content, submission_format, filter_tag, deadline FROM assignments ORDER BY id DESC;")
-            assignments = cur.fetchall()
-            
-            # Get existing platform admins
-            cur.execute("SELECT id, telegram_user_id, name, added_at FROM admin_id ORDER BY id DESC;")
-            admins = cur.fetchall()
-            
-            # Get unique users safely via sub-select query
-            cur.execute("""
-                SELECT DISTINCT user_id, 
-                       (SELECT name FROM telegram_messages WHERE user_id = tm.user_id ORDER BY id DESC LIMIT 1) as name,
-                       (SELECT username FROM telegram_messages WHERE user_id = tm.user_id ORDER BY id DESC LIMIT 1) as username
-                FROM telegram_messages tm
-                ORDER BY user_id DESC;
-            """)
-            known_users = cur.fetchall()
+    if not session.get("owner"):
+        return render_template_string(PAGE, logged=False)
+    stats = q("""SELECT (SELECT count(*) FROM users) "Users",
+        (SELECT count(*) FROM assignments) "Assignments",
+        (SELECT count(*) FROM submissions) "Submissions" """, one=True)
+    users = q("""SELECT u.*, a.user_id IS NOT NULL admin FROM users u
+                 LEFT JOIN admins a ON a.user_id=u.id ORDER BY u.name LIMIT 200""")
+    return render_template_string(PAGE, logged=True, stats=stats, users=users,
+        hook=api("getWebhookInfo").get("result", {}), csrf=session["csrf"],
+        fails=q("SELECT * FROM failures ORDER BY at DESC LIMIT 20"))
 
-            # Get student submissions log
-            cur.execute("SELECT id, assignment_code, student_id, student_name, file_info, submitted_at FROM submissions ORDER BY id DESC LIMIT 20;")
-            submissions = cur.fetchall()
-            
-            cur.close()
-            conn.close()
-        except Exception as e:
-            print(f"❌ DB fetch error: {e}")
+@app.post("/login")
+def login():
+    time.sleep(1)   # slows password guessing
+    if same(request.form.get("password", ""), PASSWORD):
+        session.update(owner=True, csrf=os.urandom(16).hex())
+    return redirect("/")
 
-    return render_template_string(
-        DASHBOARD_TEMPLATE, 
-        assignments=assignments,
-        admins=admins,
-        known_users=known_users,
-        submissions=submissions,
-        health=health_data
-    )
-
-@app.route("/promote", methods=["POST"])
-def promote_admin():
-    tg_id = request.form.get("telegram_user_id")
-    name = request.form.get("name", "Admin")
-    timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-    if tg_id:
-        conn = get_db_connection()
-        if conn:
-            try:
-                cur = conn.cursor()
-                cur.execute(
-                    "INSERT INTO admin_id (telegram_user_id, name, added_at) VALUES (%s, %s, %s) ON CONFLICT (telegram_user_id) DO NOTHING;",
-                    (tg_id, name, timestamp)
-                )
-                conn.commit()
-                cur.close()
-                conn.close()
-                
-                send_telegram_message(tg_id, f"🎉 Hello {name}, you have been promoted to an Administrator!")
-            except Exception as e:
-                print(f"❌ Promote admin error: {e}")
-
-    return redirect(url_for("dashboard"))
-
-@app.route("/webhook", methods=["POST"])
-def telegram_webhook():
-    data = request.get_json(silent=True)
-
-    if data and "message" in data:
-        message = data["message"]
-        user = message.get("from", {})
-        chat_id = message.get("chat", {}).get("id")
-        
-        user_id = user.get("id")
-        first_name = user.get("first_name", "Unknown")
-        username = user.get("username", "no_username")
-        text = message.get("text", "").strip()
-        timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-        # 1. Log incoming message
-        conn = get_db_connection()
-        if conn:
-            try:
-                cur = conn.cursor()
-                cur.execute(
-                    "INSERT INTO telegram_messages (timestamp, user_id, name, username, text) VALUES (%s, %s, %s, %s, %s);",
-                    (timestamp, user_id, first_name, username, text or "[Media]")
-                )
-                conn.commit()
-                cur.close()
-                conn.close()
-            except Exception as e:
-                print(f"❌ DB Log Error: {e}")
-
-        # 2. Assignment Creation (Admin Format: assignment create/title/content/format/filter/deadline)
-        if text.startswith("assignment create/"):
-            if not is_user_admin(user_id):
-                send_telegram_message(chat_id, "❌ Unauthorized: Only registered administrators can create assignments.")
-            else:
-                try:
-                    payload = text.replace("assignment create/", "", 1)
-                    parts = payload.split("/")
-                    
-                    if len(parts) == 5:
-                        title = parts[0].strip()
-                        content = parts[1].strip()
-                        sub_format = parts[2].strip().upper()
-                        filter_tag = parts[3].strip()
-                        deadline = parts[4].strip()
-
-                        import random
-                        code = f"{filter_tag[:3].upper()}-{random.randint(1000, 9999)}"
-
-                        conn = get_db_connection()
-                        if conn:
-                            cur = conn.cursor()
-                            cur.execute(
-                                "INSERT INTO assignments (assignment_code, title, content, submission_format, filter_tag, deadline) VALUES (%s, %s, %s, %s, %s, %s);",
-                                (code, title, content, sub_format, filter_tag, deadline)
-                            )
-                            conn.commit()
-                            cur.close()
-                            conn.close()
-                            
-                            success_text = (
-                                f"✅ Assignment Created Successfully!\n\n"
-                                f"📌 Code: `{code}`\n"
-                                f"🏷️ Title: {title}\n"
-                                f"📝 Content: {content}\n"
-                                f"📁 Format: {sub_format}\n"
-                                f"🔍 Filter: {filter_tag}\n"
-                                f"⏳ Deadline: {deadline}"
-                            )
-                            send_telegram_message(chat_id, success_text)
-                    else:
-                        send_telegram_message(chat_id, "⚠️ Incorrect format structure.\nUse:\n`assignment create/title/content/format/filter/deadline`")
-                except Exception as e:
-                    send_telegram_message(chat_id, f"❌ Error processing assignment creation: {e}")
-
-        # 3. Assignment Discovery (Format: assignment/<filter>)
-        elif text.startswith("assignment/") and not text.startswith("assignment create/"):
-            try:
-                search_filter = text.replace("assignment/", "", 1).strip()
-                
-                conn = get_db_connection()
-                if conn:
-                    cur = conn.cursor()
-                    cur.execute(
-                        "SELECT assignment_code, title, content, submission_format, deadline FROM assignments WHERE filter_tag ILIKE %s ORDER BY id DESC;",
-                        (f"%{search_filter}%",)
-                    )
-                    matches = cur.fetchall()
-                    cur.close()
-                    conn.close()
-
-                    if matches:
-                        response_msg = f"🔍 Found {len(matches)} assignment(s) for filter: *{search_filter}*\n\n"
-                        for m in matches:
-                            response_msg += f"📌 Code: `{m[0]}`\n🏷️ Title: {m[1]}\n📝 Content: {m[2]}\n📁 Format: {m[3]}\n⏳ Deadline: {m[4]}\n------------------\n"
-                        send_telegram_message(chat_id, response_msg)
-                    else:
-                        send_telegram_message(chat_id, f"ℹ️ No assignments found matching filter: `{search_filter}`")
-            except Exception as e:
-                send_telegram_message(chat_id, f"❌ Search error: {e}")
-
-        # 4. Student Assignment Submission (Format: /submit CODE)
-        elif text.startswith("/submit") or "document" in message:
-            doc = message.get("document")
-            parts = text.split()
-            
-            if len(parts) >= 2:
-                code = parts[1].strip().upper()
-                conn = get_db_connection()
-                if conn:
-                    cur = conn.cursor()
-                    cur.execute("SELECT assignment_code, submission_format, deadline FROM assignments WHERE assignment_code = %s;", (code,))
-                    assignment = cur.fetchone()
-                    cur.close()
-                    conn.close()
-
-                    if assignment:
-                        db_code, req_format, deadline = assignment
-                        
-                        # Compare deadline safely
-                        now = datetime.datetime.now()
-                        if now > deadline:
-                            send_telegram_message(chat_id, f"❌ Submission failed: The deadline for assignment `{code}` has passed.")
-                        else:
-                            file_desc = "Text Submission"
-                            if doc:
-                                file_name = doc.get("file_name", "unknown_file")
-                                file_desc = f"File: {file_name}"
-
-                            # Save submission to database
-                            conn = get_db_connection()
-                            if conn:
-                                cur = conn.cursor()
-                                cur.execute(
-                                    "INSERT INTO submissions (assignment_code, student_id, student_name, file_info) VALUES (%s, %s, %s, %s);",
-                                    (code, user_id, first_name, file_desc)
-                                )
-                                conn.commit()
-                                cur.close()
-                                conn.close()
-                                send_telegram_message(chat_id, f"✅ Success! Your submission for assignment `{code}` has been recorded.")
-                    else:
-                        send_telegram_message(chat_id, f"❌ Assignment code `{code}` not found.")
-            else:
-                send_telegram_message(chat_id, "⚠️ Please specify the assignment code.\nExample: `/submit BIO-1234`")
-
-        elif text == "/start":
-            send_telegram_message(chat_id, "Welcome to the Assignment Bot! 🎓\n- To search assignments, type: `assignment/YourFilter`\n- To submit, type: `/submit CODE` with your file")
-
-    return jsonify({"status": "ok"}), 200
+@app.post("/role")
+def role():
+    if not session.get("owner") or not same(request.form.get("csrf", ""), session["csrf"]):
+        abort(403)
+    sql = ("INSERT INTO admins VALUES(%s) ON CONFLICT DO NOTHING" if request.form["do"] == "add"
+           else "DELETE FROM admins WHERE user_id=%s")
+    q(sql, (int(request.form["id"]),))
+    return redirect("/")
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000)
