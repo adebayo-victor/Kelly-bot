@@ -31,13 +31,13 @@ def get_db_connection():
         return None
 
 def init_db():
-    """Initializes all required database tables if they don't already exist."""
+    """Initializes all required database tables (messages, assignments, submissions, admin_id) on startup."""
     conn = get_db_connection()
     if conn:
         try:
             cur = conn.cursor()
             
-            # 1. Messages table
+            # 1. Telegram Messages Table
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS telegram_messages (
                     id SERIAL PRIMARY KEY,
@@ -49,18 +49,32 @@ def init_db():
                 );
             """)
             
-            # 2. Assignments table
+            # 2. Upgraded Assignments Table
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS assignments (
                     id SERIAL PRIMARY KEY,
-                    created_at VARCHAR(20),
-                    task_title TEXT,
-                    assigned_to BIGINT,
-                    status VARCHAR(50) DEFAULT 'Pending'
+                    assignment_code VARCHAR(30) UNIQUE NOT NULL, 
+                    title TEXT NOT NULL,                         
+                    submission_format VARCHAR(20) NOT NULL,      
+                    filter_tag VARCHAR(50) NOT NULL,             
+                    deadline TIMESTAMP NOT NULL,                 
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
             """)
             
-            # 3. Admin ID table
+            # 3. Submissions Table to track student file/text uploads
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS submissions (
+                    id SERIAL PRIMARY KEY,
+                    assignment_code VARCHAR(30) REFERENCES assignments(assignment_code),
+                    student_id BIGINT NOT NULL,
+                    student_name VARCHAR(100),
+                    file_info TEXT,
+                    submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            
+            # 4. Admin ID Table
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS admin_id (
                     id SERIAL PRIMARY KEY,
@@ -73,9 +87,9 @@ def init_db():
             conn.commit()
             cur.close()
             conn.close()
-            print("✅ All database tables (messages, assignments, admin_id) verified/created successfully.")
+            print("✅ All database tables successfully initialized and verified.")
         except Exception as e:
-            print(f"❌ Table Creation Error: {e}")
+            print(f"❌ Table Initialization Error: {e}")
 
 def auto_set_webhook():
     if BOT_TOKEN and RAW_VERCEL_URL and "Not configured" not in WEBHOOK_URL:
