@@ -2,7 +2,7 @@ import os
 import datetime
 import requests
 import psycopg2
-from flask import Flask, render_template_string, request, jsonify
+from flask import Flask, render_template_string, request, jsonify, redirect, url_for
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,7 +21,6 @@ else:
     WEBHOOK_URL = "Not configured (Missing VERCEL_URL)"
 
 def get_db_connection():
-    """Lego block for establishing a connection to the Aiven database."""
     if not DATABASE_URL:
         return None
     try:
@@ -32,7 +31,6 @@ def get_db_connection():
         return None
 
 def init_db():
-    """Initializes the messages table if it doesn't already exist."""
     conn = get_db_connection()
     if conn:
         try:
@@ -55,7 +53,6 @@ def init_db():
             print(f"❌ Table Creation Error: {e}")
 
 def auto_set_webhook():
-    """Automatically registers the webhook URL with Telegram on startup."""
     if BOT_TOKEN and RAW_VERCEL_URL and "Not configured" not in WEBHOOK_URL:
         try:
             api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook"
@@ -68,12 +65,10 @@ def auto_set_webhook():
         except Exception as e:
             print(f"❌ Could not auto-register webhook: {e}")
 
-# Run table initialization and auto-register webhook on startup
 init_db()
 auto_set_webhook()
 
 def check_system_health():
-    """Performs live diagnostics on our external Lego blocks (DB & Telegram)."""
     health = {
         "db_status": "Disconnected 🔴",
         "db_error": None,
@@ -82,7 +77,6 @@ def check_system_health():
         "bot_username": None
     }
 
-    # 1. Check Aiven DB Connection
     try:
         conn = get_db_connection()
         if conn:
@@ -98,7 +92,6 @@ def check_system_health():
         health["db_status"] = "Error 🔴"
         health["db_error"] = str(e)
 
-    # 2. Check Telegram Bot Token via getMe API
     if BOT_TOKEN:
         try:
             response = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe", timeout=5)
@@ -119,7 +112,7 @@ def check_system_health():
 
     return health
 
-# Enhanced Dashboard template layout featuring the System Status Panel & Frontend Webhook View
+# Dashboard template now includes a Send Message Form block
 DASHBOARD_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -136,6 +129,10 @@ DASHBOARD_TEMPLATE = """
         .card h3 { margin-top: 0; font-size: 15px; color: #495057; border-bottom: 1px solid #dee2e6; padding-bottom: 8px; }
         .card p { font-size: 13px; margin: 6px 0; }
         .config-full { background: #e8f4fd; padding: 12px; border-radius: 6px; font-size: 13px; margin-bottom: 20px; border-left: 4px solid #0088cc; }
+        .send-box { background: #fff8e1; border: 1px solid #ffe082; border-radius: 6px; padding: 15px; margin-bottom: 20px; border-left: 4px solid #ffb300; }
+        .send-box input, .send-box textarea { width: 100%; padding: 8px; margin: 5px 0 12px 0; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: inherit; }
+        .send-box button { background: #0088cc; color: white; border: none; padding: 10px 15px; border-radius: 4px; cursor: pointer; font-weight: bold; }
+        .send-box button:hover { background: #006699; }
         .status-bar { font-size: 13px; color: #6c757d; margin-bottom: 15px; float: right; }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; }
         th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; font-size: 14px; }
@@ -144,16 +141,15 @@ DASHBOARD_TEMPLATE = """
         .no-msg { text-align: center; color: #888; padding: 20px; }
         .error-text { color: #dc3545; font-size: 11px; word-break: break-all; }
     </style>
-    <meta http-equiv="refresh" content="10">
+    <meta http-equiv="refresh" content="15">
 </head>
 <body>
     <div class="container">
-        <div class="status-bar">🔄 Auto-refreshing every 10s</div>
+        <div class="status-bar">🔄 Auto-refreshing every 15s</div>
         <h1>🤖 Bot Diagnostics & Dashboard</h1>
         
         <!-- SYSTEM HEALTH STATUS CARDS -->
         <div class="grid">
-            <!-- Database Diagnostic Card -->
             <div class="card">
                 <h3>🗄️ Aiven Database Status</h3>
                 <p><b>State:</b> {{ health.db_status }}</p>
@@ -162,7 +158,6 @@ DASHBOARD_TEMPLATE = """
                 {% endif %}
             </div>
 
-            <!-- Telegram Bot Diagnostic Card -->
             <div class="card">
                 <h3>🤖 Telegram API Connection</h3>
                 <p><b>State:</b> {{ health.bot_status }}</p>
@@ -175,14 +170,23 @@ DASHBOARD_TEMPLATE = """
             </div>
         </div>
 
-        <!-- FRONTEND WEBHOOK DISPLAY & MANUAL REGISTRATION TRIGGER -->
+        <!-- OUTBOUND MESSAGE SENDER BLOCK -->
+        <div class="send-box">
+            <h3>📤 Send Message to User from Dashboard</h3>
+            <form action="/send" method="POST">
+                <label for="chat_id"><b>Recipient Chat ID / User ID:</b> (Copy from the table below)</label>
+                <input type="text" id="chat_id" name="chat_id" placeholder="e.g., 7760238762" required>
+                
+                <label for="message"><b>Message Text:</b></label>
+                <textarea id="message" name="message" rows="3" placeholder="Type your response to the user here..." required></textarea>
+                
+                <button type="submit">Send Message via Bot 🚀</button>
+            </form>
+        </div>
+
         <div class="config-full">
             <b>Webhook Target Configured:</b> <code>{{ webhook_url }}</code><br>
-            <b>Admin ID Reference:</b> <code>{{ admin_id }}</code><br><br>
-            <b>⚡ Quick Action:</b> 
-            <a href="https://api.telegram.org/bot{{ token_val }}/setWebhook?url={{ webhook_url }}" target="_blank" style="color: #0088cc; font-weight: bold; text-decoration: underline;">
-                Click here to manually re-register this webhook with Telegram
-            </a>
+            <b>Admin ID Reference:</b> <code>{{ admin_id }}</code>
         </div>
         
         <h3>📥 Stored Historical Messages</h3>
@@ -219,10 +223,7 @@ DASHBOARD_TEMPLATE = """
 
 @app.route("/", methods=["GET"])
 def dashboard():
-    # Run diagnostics checks
     health_data = check_system_health()
-
-    # Fetch messages from DB
     messages = []
     conn = get_db_connection()
     if conn:
@@ -238,11 +239,31 @@ def dashboard():
     return render_template_string(
         DASHBOARD_TEMPLATE, 
         messages=messages,
-        webhook_url=f"{RAW_VERCEL_URL}/webhook",
+        webhook_url=WEBHOOK_URL,
         admin_id=ADMIN_ID or "Not Set",
         token_val=BOT_TOKEN or "MISSING_TOKEN",
         health=health_data
     )
+
+@app.route("/send", methods=["POST"])
+def send_message():
+    """Takes form data from dashboard and pushes an outbound message via Telegram API."""
+    chat_id = request.form.get("chat_id")
+    text = request.form.get("message")
+
+    if BOT_TOKEN and chat_id and text:
+        try:
+            telegram_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+            payload = {
+                "chat_id": chat_id,
+                "text": f"👨‍💻 [Admin Dashboard Reply]:\n{text}"
+            }
+            response = requests.post(telegram_url, json=payload, timeout=5)
+            print(f"📤 Outbound message response: {response.json()}")
+        except Exception as e:
+            print(f"❌ Error sending outbound message: {e}")
+
+    return redirect(url_for("dashboard"))
 
 @app.route("/webhook", methods=["POST"])
 def telegram_webhook():
