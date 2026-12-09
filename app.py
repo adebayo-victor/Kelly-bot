@@ -238,7 +238,7 @@ def dashboard():
     return render_template_string(
         DASHBOARD_TEMPLATE, 
         messages=messages,
-        webhook_url=WEBHOOK_URL,
+        webhook_url=f"{RAW_VERCEL_URL}/webhook",
         admin_id=ADMIN_ID or "Not Set",
         token_val=BOT_TOKEN or "MISSING_TOKEN",
         health=health_data
