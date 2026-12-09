@@ -10,8 +10,8 @@ load_dotenv()
 app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
-RAW_VERCEL_URL = os.getenv("RAW_VERCEL_URL", "")
+ENV_ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
+RAW_VERCEL_URL = os.getenv("VERCEL_URL", "")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if RAW_VERCEL_URL:
@@ -94,6 +94,26 @@ def auto_set_webhook():
 init_db()
 auto_set_webhook()
 
+def is_user_admin(user_id):
+    if not user_id:
+        return False
+    if ENV_ADMIN_ID and str(user_id) == str(ENV_ADMIN_ID):
+        return True
+    
+    conn = get_db_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM admin_id WHERE telegram_user_id = %s;", (user_id,))
+            res = cur.fetchone()
+            cur.close()
+            conn.close()
+            if res:
+                return True
+        except Exception as e:
+            print(f"❌ Admin check error: {e}")
+    return False
+
 def check_system_health():
     health = {"db_status": "Disconnected 🔴", "bot_status": "Disconnected 🔴"}
     try:
@@ -142,6 +162,9 @@ DASHBOARD_TEMPLATE = """
         .card { background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px; padding: 15px; }
         .card h3 { margin-top: 0; font-size: 15px; color: #495057; border-bottom: 1px solid #dee2e6; padding-bottom: 8px; }
         .card p { font-size: 13px; margin: 6px 0; }
+        .admin-box { background: #e8f4fd; border: 1px solid #b6e0fe; border-radius: 6px; padding: 15px; margin-bottom: 20px; border-left: 4px solid #0088cc; }
+        .admin-box input { padding: 8px; margin: 5px 10px 5px 0; border: 1px solid #ccc; border-radius: 4px; width: 280px; }
+        .admin-box button { background: #0088cc; color: white; border: none; padding: 9px 15px; border-radius: 4px; cursor: pointer; font-weight: bold; }
         table { width: 100%; border-collapse: collapse; margin-top: 10px; }
         th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; font-size: 14px; }
         th { background-color: #f8f9fa; }
@@ -165,13 +188,32 @@ DASHBOARD_TEMPLATE = """
             </div>
         </div>
 
+        <!-- SIMPLIFIED PROMOTE ADMIN PANEL -->
+        <div class="admin-box">
+            <h3>👑 Promote User to Admin by ID</h3>
+            <form action="/promote" method="POST">
+                <input type="text" name="telegram_user_id" placeholder="Enter Telegram User ID (e.g., 7760238762)" required>
+                <button type="submit">Auto-Detect Name & Promote 🛡️</button>
+            </form>
+            
+            <h4 style="margin: 15px 0 5px 0;">Current Database Admins:</h4>
+            <ul>
+                {% if admins %}
+                    {% for adm in admins %}
+                        <li><b>{{ adm[2] }}</b> (ID: <code>{{ adm[1] }}</code>) added on {{ adm[3] }}</li>
+                    {% endfor %}
+                {% else %}
+                    <li>No extra database admins found (Env fallback active).</li>
+                {% endif %}
+            </ul>
+        </div>
+
         <h3>📚 Active Assignments</h3>
         <table>
             <thead>
                 <tr>
                     <th>Code</th>
                     <th>Title</th>
-                    <th>Content</th>
                     <th>Format</th>
                     <th>Filter Tag</th>
                     <th>Deadline</th>
@@ -183,14 +225,13 @@ DASHBOARD_TEMPLATE = """
                     <tr>
                         <td><code>{{ asm[1] }}</code></td>
                         <td><b>{{ asm[2] }}</b></td>
-                        <td>{{ asm[3] }}</td>
                         <td>{{ asm[4] }}</td>
                         <td>{{ asm[5] }}</td>
                         <td>{{ asm[6] }}</td>
                     </tr>
                     {% endfor %}
                 {% else %}
-                    <tr><td colspan="6" class="no-msg">No assignments created yet. Try using <pre>assignment create/...</pre> in Telegram!</td></tr>
+                    <tr><td colspan="5" class="no-msg">No assignments created yet.</td></tr>
                 {% endif %}
             </tbody>
         </table>
@@ -203,12 +244,17 @@ DASHBOARD_TEMPLATE = """
 def dashboard():
     health_data = check_system_health()
     assignments = []
+    admins = []
     conn = get_db_connection()
     if conn:
         try:
             cur = conn.cursor()
             cur.execute("SELECT id, assignment_code, title, content, submission_format, filter_tag, deadline FROM assignments ORDER BY id DESC;")
             assignments = cur.fetchall()
+            
+            cur.execute("SELECT id, telegram_user_id, name, added_at FROM admin_id ORDER BY id DESC;")
+            admins = cur.fetchall()
+            
             cur.close()
             conn.close()
         except Exception as e:
@@ -217,8 +263,50 @@ def dashboard():
     return render_template_string(
         DASHBOARD_TEMPLATE, 
         assignments=assignments,
+        admins=admins,
         health=health_data
     )
+
+@app.route("/promote", methods=["POST"])
+def promote_admin():
+    """Pulls the name automatically from database records or Telegram API based on ID."""
+    tg_id = request.form.get("telegram_user_id")
+    timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    resolved_name = "Unknown Admin"
+
+    if tg_id:
+        conn = get_db_connection()
+        if conn:
+            try:
+                cur = conn.cursor()
+                # 1. Try to find user name from past messages stored in DB
+                cur.execute("SELECT name FROM telegram_messages WHERE user_id = %s LIMIT 1;", (tg_id,))
+                row = cur.fetchone()
+                if row and row[0]:
+                    resolved_name = row[0]
+                else:
+                    # 2. Fallback: Query Telegram getChat API if they haven't chatted recently
+                    if BOT_TOKEN:
+                        r = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getChat", params={"chat_id": tg_id}, timeout=5)
+                        res_data = r.json()
+                        if res_data.get("ok"):
+                            chat_info = res_data.get("result", {})
+                            resolved_name = chat_info.get("first_name", "Telegram User")
+                
+                # Insert into admin table
+                cur.execute(
+                    "INSERT INTO admin_id (telegram_user_id, name, added_at) VALUES (%s, %s, %s) ON CONFLICT (telegram_user_id) DO NOTHING;",
+                    (tg_id, resolved_name, timestamp)
+                )
+                conn.commit()
+                cur.close()
+                conn.close()
+                
+                send_telegram_message(tg_id, f"🎉 Hello {resolved_name}, you have been promoted to an Administrator!")
+            except Exception as e:
+                print(f"❌ Promote admin error: {e}")
+
+    return redirect(url_for("dashboard"))
 
 @app.route("/webhook", methods=["POST"])
 def telegram_webhook():
@@ -235,7 +323,6 @@ def telegram_webhook():
         text = message.get("text", "").strip()
         timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-        # 1. LOG MESSAGE
         conn = get_db_connection()
         if conn:
             try:
@@ -250,13 +337,11 @@ def telegram_webhook():
             except Exception as e:
                 print(f"❌ DB Log Error: {e}")
 
-        # 2. FEATURE: assignment create/title/content/format/filter/deadline
         if text.startswith("assignment create/"):
-            if ADMIN_ID and str(user_id) != str(ADMIN_ID):
-                send_telegram_message(chat_id, "❌ Unauthorized: Only the admin can create assignments.")
+            if not is_user_admin(user_id):
+                send_telegram_message(chat_id, "❌ Unauthorized: Only registered administrators can create assignments.")
             else:
                 try:
-                    # Strip prefix and split by '/'
                     payload = text.replace("assignment create/", "", 1)
                     parts = payload.split("/")
                     
@@ -267,7 +352,6 @@ def telegram_webhook():
                         filter_tag = parts[3].strip()
                         deadline = parts[4].strip()
 
-                        # Generate a clean short unique code (e.g., first 3 letters of filter + random digits)
                         import random
                         code = f"{filter_tag[:3].upper()}-{random.randint(1000, 9999)}"
 
@@ -297,7 +381,6 @@ def telegram_webhook():
                 except Exception as e:
                     send_telegram_message(chat_id, f"❌ Error processing assignment creation: {e}")
 
-        # 3. FEATURE: assignment/<filter> (Finding assignments)
         elif text.startswith("assignment/") and not text.startswith("assignment create/"):
             try:
                 search_filter = text.replace("assignment/", "", 1).strip()
@@ -324,7 +407,7 @@ def telegram_webhook():
                 send_telegram_message(chat_id, f"❌ Search error: {e}")
 
         elif text == "/start":
-            send_telegram_message(chat_id, "Welcome! 🎓\n- To search for assignments, type: `assignment/YourFilter`\n- To submit, type `/submit CODE`")
+            send_telegram_message(chat_id, "Welcome! 🎓\n- To search for assignments, type: `assignment/YourFilter`")
 
     return jsonify({"status": "ok"}), 200
 
