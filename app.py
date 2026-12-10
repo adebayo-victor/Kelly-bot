@@ -1,5 +1,5 @@
 """Assignment and file bot."""
-import hmac, io, os, random, subprocess, tempfile, threading, time, zipfile
+import csv, re, shutil, hmac, io, os, random, subprocess, tempfile, threading, time, zipfile
 from psycopg2.pool import ThreadedConnectionPool
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -11,6 +11,9 @@ from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
 import pypdfium2 as pdfium
 from pdf2docx import Converter
+import markdown
+from fpdf import FPDF
+from fpdf.fonts import FontFace
 from openpyxl import Workbook, load_workbook
 
 # ===== CONFIG, DATABASE, TELEGRAM =====
@@ -92,6 +95,7 @@ def say(chat, text, buttons=None):
     api("sendMessage", chat_id=chat, text=text[:4000], **extra)
 
 def send_file(chat, name, content, caption=""):
+    CTX.tapped = None   # later messages belong below the file
     r = api("sendDocument", files={"document": (name, content)}, chat_id=chat, caption=caption)
     if not r.get("ok"):
         raise RuntimeError(r.get("description"))
@@ -124,16 +128,17 @@ def merge(blobs):
 
 def split(blob, pages):
     reader = PdfReader(io.BytesIO(blob))
-    a, _, b = pages.replace(" ", "").partition("-")
-    a, b = int(a), int(b or a)
-    if not 1 <= a <= b <= len(reader.pages):
-        raise ValueError(f"Pick pages between 1 and {len(reader.pages)}.")
     w = PdfWriter()
-    for i in range(a - 1, b):
-        w.add_page(reader.pages[i])
+    for part in pages.replace(" ", "").split(","):
+        x, _, y = part.partition("-")
+        x, y = int(x), int(y or x)
+        if not 1 <= x <= y <= len(reader.pages):
+            raise ValueError(f"Pick pages between 1 and {len(reader.pages)}.")
+        for i in range(x - 1, y):
+            w.add_page(reader.pages[i])
     return _write(w)
 
-def pdf_to_images(blob):
+def pdf_to_images(blob, fmt="PNG"):
     doc = pdfium.PdfDocument(blob)
     if len(doc) > 30:
         raise ValueError("Limit is 30 pages. Split the PDF first.")
@@ -141,8 +146,8 @@ def pdf_to_images(blob):
     with zipfile.ZipFile(out, "w") as z:
         for i in range(len(doc)):
             img = io.BytesIO()
-            doc[i].render(scale=2).to_pil().save(img, "PNG")
-            z.writestr(f"page_{i + 1}.png", img.getvalue())
+            doc[i].render(scale=2).to_pil().save(img, fmt)
+            z.writestr(f"page_{i + 1}.{fmt.lower()}", img.getvalue())
     return out.getvalue()
 
 def office(blob, kind):
@@ -161,6 +166,61 @@ def office(blob, kind):
                             "--convert-to", "pdf", "--outdir", d, src], check=True, timeout=120)
         with open(dst, "rb") as f:
             return f.read()
+
+SOFFICE = bool(shutil.which("soffice"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+class Doc(FPDF):
+    def footer(self):
+        if self.page_no() > 1 or self.pages_count > 1:
+            self.set_y(-15)
+            self.set_font("body", size=9)
+            self.cell(0, 8, str(self.page_no()), align="C")
+
+def text_pdf(body, title="", details="", md=False):
+    pdf = Doc()
+    pdf.set_margins(20, 20)
+    pdf.set_auto_page_break(True, 20)
+    for family, style, f in [("body", "", ""), ("body", "B", "-Bold"), ("body", "I", "-Oblique"),
+                             ("body", "BI", "-BoldOblique"), ("mono", "", "Mono"), ("mono", "B", "Mono-Bold")]:
+        path = os.path.join(HERE, f"DejaVuSans{f}.ttf")
+        if not os.path.exists(path):
+            raise RuntimeError(f"Missing font file {os.path.basename(path)}")
+        pdf.add_font(family, style, path)
+    pdf.add_page()
+    def block(t, size, style="", align="L"):
+        pdf.set_font("body", style, size)
+        pdf.multi_cell(0, size * 0.55, t, align=align, new_x="LMARGIN", new_y="NEXT")
+    if title:
+        block(title, 18, "B", "C")
+        pdf.ln(3)
+    if details:
+        block(details, 11)
+        pdf.ln(5)
+    body = body.replace("\r", "").replace("\t", "    ")
+    pdf.set_font("body", size=12)
+    if md:
+        # raw HTML is escaped and images are dropped, so nothing is fetched from disk or the web
+        safe = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", body).replace("<", "&lt;")
+        out = markdown.markdown(safe, extensions=["tables", "fenced_code"])
+        out = re.sub(r"<img[^>]*>", "", out)
+        mono = FontFace(family="mono")
+        pdf.write_html(out, font_family="body", tag_styles={"code": mono, "pre": mono})
+    else:
+        block(body, 12)
+    return bytes(pdf.output())
+
+def decode(blob):
+    try:
+        return blob.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("I can't read that text. Save it as UTF-8 and send it again.")
+
+def to_csv(blob):
+    head, rows = read_xlsx(blob)
+    out = io.StringIO()
+    csv.writer(out).writerows([head] + rows)
+    return out.getvalue().encode("utf-8-sig")
 
 def make_xlsx(rows):
     wb = Workbook()
@@ -324,19 +384,23 @@ def record(chat, uid, name, a, file_id, file_name):
 
 def kind_of(name):
     n = name.lower()
-    for kind, exts in (("image", FORMATS["IMAGE"]), ("pdf", (".pdf",)), ("docx", (".docx",))):
+    for kind, exts in (("image", FORMATS["IMAGE"]), ("pdf", (".pdf",)), ("docx", (".docx",)),
+                       ("text", (".txt", ".md")), ("csv", (".csv",)), ("xlsx", (".xlsx",))):
         if n.endswith(exts):
             return kind
 
 def offer(chat, uid, f):
     kind = kind_of(f["name"])
+    if kind == "docx" and not SOFFICE:
+        return say(chat, "I can't convert Word files yet. In Word, choose Save as PDF and send that.")
     if not kind:
         return say(chat, "That file type isn't supported yet.")
     set_session(uid, "convert", {"kind": kind, "files": [f]})
     rows = {"image": [[("Make PDF", "do:img"), ("Add more images", "more")]],
-            "pdf": [[("To Word", "do:to_docx"), ("To images", "do:pages")],
+            "pdf": [[("To Word", "do:to_docx")], [("To PNG", "do:pages"), ("To JPG", "do:jpg")],
                     [("Merge", "more"), ("Split", "split")]],
-            "docx": [[("To PDF", "do:to_pdf")]]}[kind]
+            "docx": [[("To PDF", "do:to_pdf")]], "text": [[("Make PDF", "do:text")]],
+            "csv": [[("To Excel", "do:xlsx")]], "xlsx": [[("To CSV", "do:csv")]]}[kind]
     say(chat, f"What should I do with {f['name']}?", rows + [CANCEL])
 
 def convert(chat, uid, name, data, action, pages=None):
@@ -351,16 +415,44 @@ def convert(chat, uid, name, data, action, pages=None):
         out, new = split(blobs[0], pages), "split.pdf"
     elif action == "pages":
         out, new = pdf_to_images(blobs[0]), "pages.zip"
+    elif action == "jpg":
+        out, new = pdf_to_images(blobs[0], "JPEG"), "pages.zip"
+    elif action == "text":
+        md = data["files"][0]["name"].lower().endswith(".md")
+        out, new = text_pdf(decode(blobs[0]), md=md), "document.pdf"
+    elif action == "xlsx":
+        out, new = make_xlsx(csv.reader(io.StringIO(decode(blobs[0])))), "sheet.xlsx"
+    elif action == "csv":
+        out, new = to_csv(blobs[0]), "sheet.csv"
     else:
         out = office(blobs[0], action)
         new = "converted." + ("docx" if action == "to_docx" else "pdf")
-    a = open_assignment(data["submit"]) if data.get("submit") else None
     sent = send_file(chat, new, out)
+    if data.get("submit"):
+        return confirm(chat, uid, data["submit"], sent["document"]["file_id"], new)
     clear(uid)
-    if a:
-        record(chat, uid, name, a, sent["document"]["file_id"], new)
-    else:
-        say(chat, "✅ Done! Your file is above.", [[("🔄 Convert another", "convert")], HOME])
+    say(chat, "✅ Done! Your file is above.", [[("🔄 Convert another", "convert")], HOME])
+
+def confirm(chat, uid, aid, file_id, file_name):
+    set_session(uid, "confirm", {"aid": aid, "id": file_id, "name": file_name})
+    say(chat, "Open the PDF above and check it. Submit this version?", [[("✅ Submit", "send")], CANCEL])
+
+def finish(chat, uid, data):
+    parts = [t for _, t in sorted(data["parts"])]
+    if not parts:
+        raise ValueError("Send your text first, then tap Finish.")
+    body = "".join(t + ("\n" if len(t) > 4000 else "\n\n") for t in parts)
+    out = text_pdf(body, data["title"], data.get("details", ""), md=data.get("md", False))
+    sent = send_file(chat, "document.pdf", out)
+    if data.get("aid"):
+        return confirm(chat, uid, data["aid"], sent["document"]["file_id"], "document.pdf")
+    clear(uid)
+    say(chat, "✅ Your PDF is ready.", [[("✍️ Write another", "write")], HOME])
+
+def start_writing(chat, uid, data):
+    set_session(uid, "writing", {**data, "parts": []})
+    say(chat, "Type or paste your text. Send as many messages as you like, then tap Finish.",
+        [[("✅ Finish", "finish")], CANCEL])
 
 def got_file(chat, uid, name, f, caption):
     step, data = get_session(uid)
@@ -375,7 +467,7 @@ def got_file(chat, uid, name, f, caption):
         if f["name"].lower().endswith(FORMATS[a["format"]]):
             return record(chat, uid, name, a, f["id"], f["name"])
         rows = [CANCEL]
-        if a["format"] == "PDF" and kind_of(f["name"]) in ("image", "docx"):
+        if a["format"] == "PDF" and kind_of(f["name"]) in (("image", "text") + (("docx",) if SOFFICE else ())):
             set_session(uid, "fix", {"aid": a["id"], "file": f})
             rows.insert(0, [("Convert and submit", "fix")])
         return say(chat, f"This needs {a['format']}. Send another file.", rows)
@@ -490,14 +582,17 @@ def on_button(chat, uid, name, key):
         show(chat, int(arg))
     elif action == "submit":
         set_session(uid, "submit", {"aid": int(arg)})
-        say(chat, "Send your file now.", [CANCEL])
+        typed = [[("✍️ Type it here instead", f"type:{arg}")]] if open_assignment(int(arg))["format"] in ("PDF", "ANY") else []
+        say(chat, "Send your file now.", typed + [CANCEL])
     elif action == "fix" and step == "fix":
         f = data["file"]
         convert(chat, uid, name, {"files": [f], "submit": data["aid"]},
-                "img" if kind_of(f["name"]) == "image" else "to_pdf")
+                {"image": "img", "text": "text", "docx": "to_pdf"}[kind_of(f["name"])])
     elif action == "convert":
         clear(uid)
-        say(chat, "Send me an image, PDF or DOCX.", [CANCEL])
+        say(chat, "Send me a file and I'll show the choices:\n\nPhotos → PDF\nPDF → Word, PNG, JPG, merge, split\n"
+                  "TXT or Markdown → PDF\nCSV ↔ Excel" + ("\nWord → PDF" if SOFFICE else "") +
+                  "\n\nOr type your text and get a PDF.", [[("✍️ Type text → PDF", "write")], CANCEL])
     elif action == "more" and step == "convert":
         set_session(uid, "more", data)
         say(chat, "Send the other files, then tap Done.", [[("Done", "done")], CANCEL])
@@ -507,7 +602,22 @@ def on_button(chat, uid, name, key):
         convert(chat, uid, name, data, arg)
     elif action == "split" and step == "convert":
         set_session(uid, "split", data)
-        say(chat, "Which pages? For example 2-5", [CANCEL])
+        say(chat, "Which pages? For example 2-5 or 1,3,6", [CANCEL])
+    elif action == "write":
+        set_session(uid, "title", {})
+        say(chat, "What title should it have?", [[("Skip", "notitle")], CANCEL])
+    elif action == "notitle" and step == "title":
+        start_writing(chat, uid, {"title": ""})
+    elif action == "type":
+        a = open_assignment(int(arg))
+        set_session(uid, "details", {"aid": a["id"], "title": a["title"]})
+        say(chat, "Send your name, matric number and course, one per line.", [[("Skip", "nodetails")], CANCEL])
+    elif action == "nodetails" and step == "details":
+        start_writing(chat, uid, data)
+    elif action == "finish" and step == "writing":
+        finish(chat, uid, data)
+    elif action == "send" and step == "confirm":
+        record(chat, uid, name, open_assignment(data["aid"]), data["id"], data["name"])
     elif action == "sheet":
         set_session(uid, "sheet", {})
         say(chat, "Type rows, separating cells with |\nName | Score\nAda | 78", [CANCEL])
@@ -574,6 +684,16 @@ def on_message(chat, uid, name, m):
                         m.get("caption", "").strip())
     step, data = get_session(uid)
     low = text.lower()
+    if step in ("title", "details", "writing") and text not in NAV and not low.startswith("/"):
+        if step == "title":
+            return start_writing(chat, uid, {"title": text[:150]})
+        if step == "details":
+            return start_writing(chat, uid, {**data, "details": text[:300]})
+        if sum(len(t) for _, t in data["parts"]) + len(text) > 60000:
+            return say(chat, "That's the limit. Tap Finish.", [[("✅ Finish", "finish")], CANCEL])
+        q("""UPDATE sessions SET data=jsonb_set(data, '{parts}', (data->'parts') || %s::jsonb)
+             WHERE user_id=%s AND step='writing'""", (Json([[m["message_id"], m["text"]]]), uid))
+        return say(chat, "Added. Send more or tap Finish.", [[("✅ Finish", "finish")], CANCEL])
     cmd = low.lstrip("/")
     if text in NAV or cmd in ("find", "convert", "sheet", "create", "help"):
         clear(uid)
