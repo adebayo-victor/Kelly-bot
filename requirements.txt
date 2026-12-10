@@ -9,3 +9,5 @@ pypdf
 pypdfium2
 pdf2docx
 openpyxl
+fpdf2
+markdown
