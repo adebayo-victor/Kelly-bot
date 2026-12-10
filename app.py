@@ -281,7 +281,10 @@ def parse_date(v):
                 pass
         else:
             raise ValueError("I couldn't read that date. Try 20/12/2026 5pm.")
-    v = v.replace(tzinfo=TZ)
+    if v.tzinfo is None:
+        v = v.replace(tzinfo=TZ)
+    else:
+        v = v.astimezone(TZ)
     if v <= datetime.now(TZ):
         raise ValueError("The deadline must be in the future.")
     return v
@@ -375,12 +378,15 @@ def share(code):
     return f"\n\nSend students this link:\nhttps://t.me/{BOTNAME}?start={code}"
 
 def record(chat, uid, name, a, file_id, file_name):
+    previous = q("SELECT id FROM submissions WHERE assignment_id=%s AND student_id=%s",
+                 (a["id"], uid), True)
     q("""INSERT INTO submissions(assignment_id,student_id,name,file_id,file_name)
          VALUES(%s,%s,%s,%s,%s) ON CONFLICT(assignment_id,student_id) DO UPDATE SET
-         file_id=EXCLUDED.file_id, file_name=EXCLUDED.file_name, submitted_at=now(),
-         score=NULL, comment=NULL""", (a["id"], uid, name, file_id, file_name))
+         name=EXCLUDED.name, file_id=EXCLUDED.file_id, file_name=EXCLUDED.file_name,
+         submitted_at=now(), score=NULL, comment=NULL""", (a["id"], uid, name, file_id, file_name))
     clear(uid)
-    say(chat, f"✅ Received {file_name} for {a['code']} at {stamp(datetime.now(TZ))}.")
+    verb = "Updated" if previous else "Received"
+    say(chat, f"✅ {verb}: {file_name} for {a['code']}.\nSubmitted at {stamp(datetime.now(TZ))}.")
 
 def kind_of(name):
     n = name.lower()
@@ -546,14 +552,24 @@ def on_button(chat, uid, name, key):
     step, data = get_session(uid)
     action, _, arg = key.partition(":")
     if action in ("create", "mine", "bulk", "publish", "bulkgo", "marksgo") and not is_admin(uid):
-        return say(chat, "Only teachers can do that.")
+        return say(chat, "Only HOCs/admins can do that.")
     if action == "help":
         say(chat, HELP)
     elif action == "work":
-        rows = q("""SELECT a.code, a.title, s.score FROM submissions s JOIN assignments a
-                    ON a.id=s.assignment_id WHERE s.student_id=%s ORDER BY s.id DESC LIMIT 10""", (uid,))
-        say(chat, "\n".join(f"✅ {r['code']} {r['title']}: submitted" for r in rows)
-            or "You haven't submitted anything yet.", [[("📚 Find an assignment", "find")]])
+        rows = q("""SELECT a.code, a.title, a.closed, a.deadline, s.score, s.comment
+                    FROM submissions s JOIN assignments a ON a.id=s.assignment_id
+                    WHERE s.student_id=%s ORDER BY s.id DESC LIMIT 10""", (uid,))
+        lines = []
+        for r in rows:
+            status = "Closed" if r["closed"] or r["deadline"] <= datetime.now(TZ) else "Open"
+            line = f"✅ {r['code']} — {r['title']}: submitted ({status})"
+            if r["score"] is not None:
+                line += f"\n   Result: {r['score']}"
+                if r["comment"]:
+                    line += f" — {r['comment']}"
+            lines.append(line)
+        say(chat, "\n".join(lines) or "You haven't submitted anything yet.",
+            [[("📚 Find an assignment", "find")], HOME])
     elif action == "back" and step and step.startswith("new:"):
         ask(chat, uid, ORDER[max(ORDER.index(step[4:]) - 1, 0)], data)
     elif action == "cancel":
@@ -640,8 +656,11 @@ def on_button(chat, uid, name, key):
         a = owned(uid, int(arg))
         n = q("SELECT count(*) n FROM submissions WHERE assignment_id=%s", (a["id"],), True)["n"]
         i = a["id"]
-        say(chat, f"{a['code']}: {n} submissions{' (closed)' if a['closed'] else ''}",
-            [[("📦 Download ZIP", f"get:{i}")], [("🔒 Close submissions", f"close:{i}")], CANCEL])
+        rows = [[("📦 Download ZIP", f"get:{i}"), ("📊 Export marksheet", f"export:{i}")],
+                [("📝 Upload results", f"marks:{i}")]]
+        if not a["closed"]:
+            rows.append([("🔒 Close submissions", f"close:{i}")])
+        say(chat, f"{a['code']}: {n} submissions{' (closed)' if a['closed'] else ''}", rows + [CANCEL])
     elif action in ("export", "get", "marks", "close"):
         a = owned(uid, int(arg))
         subs = q("SELECT * FROM submissions WHERE assignment_id=%s ORDER BY name", (a["id"],))
@@ -656,7 +675,8 @@ def on_button(chat, uid, name, key):
             say(chat, "Upload the marked sheet.", [CANCEL])
         else:
             q("UPDATE assignments SET closed=TRUE WHERE id=%s", (a["id"],))
-            say(chat, "Closed.")
+            say(chat, f"🔒 {a['code']} is now closed. {len(subs)} submission(s) are available to download.",
+                [[("📦 Download ZIP", f"get:{a['id']}"), ("📊 Export marksheet", f"export:{a['id']}")], HOME])
     elif action == "marksgo" and step == "marks_ok":
         a = owned(uid, data["aid"])
         clear(uid)
@@ -777,7 +797,13 @@ def webhook():
     except Exception as e:
         q("INSERT INTO failures(what,error) VALUES(%s,%s)",
           (f"user {uid}", repr(e).replace(TOKEN, "***")[:500]))
-        say(chat, "That didn't work. Please try again.")
+        # Let Telegram retry this update instead of permanently swallowing it.
+        q("DELETE FROM updates WHERE id=%s", (u["update_id"],))
+        try:
+            say(chat, "That didn't work. I'm retrying the request; please wait a moment.")
+        except Exception:
+            pass
+        return "retry", 500
     return "ok"
 
 PAGE = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
