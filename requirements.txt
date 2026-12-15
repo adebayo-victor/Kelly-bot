@@ -11,3 +11,4 @@ pdf2docx
 openpyxl
 fpdf2
 markdown
+mammoth
