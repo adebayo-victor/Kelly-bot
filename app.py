@@ -12,6 +12,7 @@ from pypdf import PdfReader, PdfWriter
 import pypdfium2 as pdfium
 from pdf2docx import Converter
 import markdown
+import mammoth
 from fpdf import FPDF
 from fpdf.fonts import FontFace
 from openpyxl import Workbook, load_workbook
@@ -199,7 +200,12 @@ def text_pdf(body, title="", details="", md=False):
         pdf.ln(5)
     body = body.replace("\r", "").replace("\t", "    ")
     pdf.set_font("body", size=12)
-    if md:
+    if md == "html":
+        # HTML produced from a Word file: pictures are dropped, tables and text are kept
+        out = re.sub(r"<img[^>]*>", "", body)
+        mono = FontFace(family="mono")
+        pdf.write_html(out, font_family="body", tag_styles={"code": mono, "pre": mono})
+    elif md:
         # raw HTML is escaped and images are dropped, so nothing is fetched from disk or the web
         safe = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", body).replace("<", "&lt;")
         out = markdown.markdown(safe, extensions=["tables", "fenced_code"])
@@ -209,6 +215,19 @@ def text_pdf(body, title="", details="", md=False):
     else:
         block(body, 12)
     return bytes(pdf.output())
+
+NOTE = ("ℹ️ Without a full Word engine this is a simple version: text, headings, lists "
+        "and tables are kept, but pictures and exact layout are not. Please check it.")
+
+def docx_pdf(blob):
+    """Word to PDF using only Python libraries (no LibreOffice)."""
+    try:
+        page = mammoth.convert_to_html(io.BytesIO(blob), convert_image=lambda image: []).value
+    except Exception:
+        raise ValueError("I couldn't open that Word file. Is it a .docx and not damaged?")
+    if not re.sub(r"<[^>]+>", "", page).strip():
+        raise ValueError("That Word file has no readable text.")
+    return text_pdf(page, md="html")
 
 def decode(blob):
     try:
@@ -397,8 +416,6 @@ def kind_of(name):
 
 def offer(chat, uid, f):
     kind = kind_of(f["name"])
-    if kind == "docx" and not SOFFICE:
-        return say(chat, "I can't convert Word files yet. In Word, choose Save as PDF and send that.")
     if not kind:
         return say(chat, "That file type isn't supported yet.")
     set_session(uid, "convert", {"kind": kind, "files": [f]})
@@ -413,6 +430,7 @@ def convert(chat, uid, name, data, action, pages=None):
     say(chat, "⏳ Working on it. Big files can take a minute…")
     api("sendChatAction", chat_id=chat, action="upload_document")
     blobs = [download(f["id"]) for f in data["files"]]
+    note = ""
     if action == "img":
         out, new = images_to_pdf(blobs), "images.pdf"
     elif action == "merge":
@@ -430,18 +448,20 @@ def convert(chat, uid, name, data, action, pages=None):
         out, new = make_xlsx(csv.reader(io.StringIO(decode(blobs[0])))), "sheet.xlsx"
     elif action == "csv":
         out, new = to_csv(blobs[0]), "sheet.csv"
+    elif action == "to_pdf" and not SOFFICE:
+        out, new, note = docx_pdf(blobs[0]), "converted.pdf", NOTE
     else:
         out = office(blobs[0], action)
         new = "converted." + ("docx" if action == "to_docx" else "pdf")
     sent = send_file(chat, new, out)
     if data.get("submit"):
-        return confirm(chat, uid, data["submit"], sent["document"]["file_id"], new)
+        return confirm(chat, uid, data["submit"], sent["document"]["file_id"], new, note)
     clear(uid)
-    say(chat, "✅ Done! Your file is above.", [[("🔄 Convert another", "convert")], HOME])
+    say(chat, ("✅ Done! Your file is above." + ("\n\n" + note if note else "")), [[("🔄 Convert another", "convert")], HOME])
 
-def confirm(chat, uid, aid, file_id, file_name):
+def confirm(chat, uid, aid, file_id, file_name, note=""):
     set_session(uid, "confirm", {"aid": aid, "id": file_id, "name": file_name})
-    say(chat, "Open the PDF above and check it. Submit this version?", [[("✅ Submit", "send")], CANCEL])
+    say(chat, "Open the PDF above and check it. Submit this version?" + ("\n\n" + note if note else ""), [[("✅ Submit", "send")], CANCEL])
 
 def finish(chat, uid, data):
     parts = [t for _, t in sorted(data["parts"])]
@@ -473,7 +493,7 @@ def got_file(chat, uid, name, f, caption):
         if f["name"].lower().endswith(FORMATS[a["format"]]):
             return record(chat, uid, name, a, f["id"], f["name"])
         rows = [CANCEL]
-        if a["format"] == "PDF" and kind_of(f["name"]) in (("image", "text") + (("docx",) if SOFFICE else ())):
+        if a["format"] == "PDF" and kind_of(f["name"]) in ("image", "text", "docx"):
             set_session(uid, "fix", {"aid": a["id"], "file": f})
             rows.insert(0, [("Convert and submit", "fix")])
         return say(chat, f"This needs {a['format']}. Send another file.", rows)
@@ -607,7 +627,7 @@ def on_button(chat, uid, name, key):
     elif action == "convert":
         clear(uid)
         say(chat, "Send me a file and I'll show the choices:\n\nPhotos → PDF\nPDF → Word, PNG, JPG, merge, split\n"
-                  "TXT or Markdown → PDF\nCSV ↔ Excel" + ("\nWord → PDF" if SOFFICE else "") +
+                  "TXT or Markdown → PDF\nCSV ↔ Excel" + ("\nWord (.docx) → PDF" + ("" if SOFFICE else " (simple version)")) +
                   "\n\nOr type your text and get a PDF.", [[("✍️ Type text → PDF", "write")], CANCEL])
     elif action == "more" and step == "convert":
         set_session(uid, "more", data)
