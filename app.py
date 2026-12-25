@@ -60,6 +60,12 @@ def init_db():
       assignment_id INT REFERENCES assignments(id), student_id BIGINT, name TEXT, file_id TEXT,
       file_name TEXT, submitted_at TIMESTAMPTZ DEFAULT now(), score TEXT, comment TEXT,
       UNIQUE(assignment_id, student_id));
+    CREATE TABLE IF NOT EXISTS members(chat_id BIGINT, user_id BIGINT, name TEXT,
+      seen TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(chat_id, user_id));
+    CREATE TABLE IF NOT EXISTS trivia_wins(chat_id BIGINT, message_id BIGINT, user_id BIGINT,
+      name TEXT, PRIMARY KEY(chat_id, message_id));
+    CREATE TABLE IF NOT EXISTS daily(chat_id BIGINT, day DATE, user_id BIGINT, name TEXT, title TEXT,
+      PRIMARY KEY(chat_id, day));
     """)
 
 def is_admin(uid):
@@ -771,6 +777,165 @@ def on_message(chat, uid, name, m):
     else:
         menu(chat, uid)
 
+# ===== GROUP FUN =====
+# Quiz: (question, [options], index of the correct option)
+QUIZ = [
+    ("What is the capital of Australia?", ["Sydney", "Canberra", "Melbourne", "Perth"], 1),
+    ("Which planet is the largest?", ["Saturn", "Neptune", "Jupiter", "Earth"], 2),
+    ("What is the chemical symbol for gold?", ["Au", "Ag", "Gd", "Go"], 0),
+    ("Which is the longest river in Africa?", ["Congo", "Niger", "Zambezi", "Nile"], 3),
+    ("In which year did Nigeria become independent?", ["1957", "1960", "1963", "1966"], 1),
+    ("Which city was Nigeria's capital before Abuja?", ["Lagos", "Kano", "Ibadan", "Enugu"], 0),
+    ("Which planet is the hottest?", ["Mercury", "Mars", "Venus", "Jupiter"], 2),
+    ("Who painted the Mona Lisa?", ["Picasso", "Leonardo da Vinci", "Van Gogh", "Michelangelo"], 1),
+    ("Which is the largest ocean?", ["Atlantic", "Indian", "Arctic", "Pacific"], 3),
+    ("What is the smallest prime number?", ["0", "1", "2", "3"], 2),
+    ("Who won the 2018 FIFA World Cup?", ["Croatia", "France", "Brazil", "Germany"], 1),
+    ("Who won the 2022 FIFA World Cup?", ["Argentina", "France", "Morocco", "Brazil"], 0),
+    ("What is the currency of Japan?", ["Won", "Yuan", "Yen", "Baht"], 2),
+    ("How many bones are in an adult human body?", ["186", "206", "226", "246"], 1),
+    ("What is the fastest land animal?", ["Lion", "Cheetah", "Horse", "Leopard"], 1),
+    ("Which gas do plants take in from the air?", ["Oxygen", "Nitrogen", "Carbon dioxide", "Helium"], 2),
+    ("What is the tallest mountain above sea level?", ["K2", "Kilimanjaro", "Everest", "Denali"], 2),
+    ("What is the capital of Ghana?", ["Kumasi", "Accra", "Tema", "Lomé"], 1),
+    ("Who wrote Romeo and Juliet?", ["Dickens", "Shakespeare", "Chaucer", "Wilde"], 1),
+    ("How many legs does a spider have?", ["6", "8", "10", "12"], 1),
+    ("Which is the largest country by area?", ["Canada", "China", "USA", "Russia"], 3),
+    ("How many continents are there?", ["5", "6", "7", "8"], 2),
+]
+TRUTHS = ["What's the last lie you told?", "What's your most embarrassing moment?",
+          "Who in this group would you swap lives with for a day?", "What's a song you secretly love?",
+          "What's the silliest thing you're afraid of?", "What's the worst gift you've ever received?",
+          "What's your most useless talent?", "Who was your first crush?",
+          "What's the longest you've gone without a bath?", "What's your biggest red flag?"]
+DARES = ["Send the 5th photo in your gallery.", "Talk in rhymes for the next 3 messages.",
+         "Change your profile photo to a potato for an hour.", "Voice-note yourself singing the chorus of any song.",
+         "Write a two-line poem about the last person who messaged you.", "Send your most-used emoji 10 times.",
+         "Say something nice about everyone who's online.", "Describe your day as a movie trailer."]
+WYR = [("Never use your phone again", "Never watch TV or movies again"),
+       ("Always be 10 minutes late", "Always be 20 minutes early"),
+       ("Fly", "Be invisible"), ("Have unlimited data", "Have unlimited airtime"),
+       ("Live without music", "Live without snacks"), ("Be famous", "Be rich and unknown"),
+       ("Speak every language", "Talk to animals"), ("Never sleep", "Never eat"),
+       ("Lose your phone for a week", "Lose your wallet for a week")]
+BALL = ["Yes, definitely.", "It is certain.", "Without a doubt.", "Most likely.", "Signs point to yes.",
+        "Ask again later.", "I can't say right now.", "Don't count on it.", "My sources say no.",
+        "Very doubtful.", "Absolutely not.", "The stars say maybe."]
+TITLES = ["Chief Gist Officer", "Professional Overthinker", "Snack Inspector", "Meme Lord",
+          "Voice-Note Menace", "Senior Vibe Curator", "Keeper of Unread Messages", "Captain Late Reply",
+          "Sticker Specialist", "Lord of the Group Chat", "Minister of Banter", "Night Owl Supreme"]
+WELCOME = ["Welcome, {n}! Pull up a chair, the gist is hot.", "{n} has entered the chat. Act normal.",
+           "A wild {n} appeared! Say hi, everyone.", "Welcome {n}! Please deposit one meme at the door."]
+DICE = {"dice": "🎲", "dart": "🎯", "slots": "🎰", "basket": "🏀", "football": "⚽", "bowling": "🎳"}
+GROUP_HELP = ("Kelly's group fun:\n/trivia  a question, fastest finger wins\n/leaderboard  trivia winners\n"
+              "/truth  /dare  /wyr  party games\n/8ball <question>  ask the ball\n/ship  pair two members\n"
+              "/legend  today's legend\n/dice /dart /slots /basket /football /bowling\n\n"
+              "Make me an admin so I can see everyone who joins in.")
+
+def remember(chat, user):
+    if user and not user.get("is_bot"):
+        name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or "Someone"
+        q("""INSERT INTO members(chat_id,user_id,name) VALUES(%s,%s,%s) ON CONFLICT(chat_id,user_id)
+             DO UPDATE SET name=EXCLUDED.name, seen=now()""", (chat, user["id"], name))
+
+def pick_members(chat, n):
+    rows = q("SELECT user_id, name FROM members WHERE chat_id=%s ORDER BY random() LIMIT %s", (chat, n))
+    if len(rows) < n:
+        raise ValueError(f"I need to have seen at least {n} people chatting here first. Say hi, everyone!")
+    return rows
+
+def g_trivia(chat, user, arg):
+    i = random.randrange(len(QUIZ))
+    text, opts, _ = QUIZ[i]
+    order = list(range(4))
+    random.shuffle(order)
+    api("sendMessage", chat_id=chat, text=f"🧠 TRIVIA\n\n{text}", reply_markup={"inline_keyboard": [
+        [{"text": opts[k], "callback_data": f"g:t:{i}:{k}"}] for k in order]})
+
+def g_board(chat, user, arg):
+    rows = q("""SELECT name, count(*) n FROM trivia_wins WHERE chat_id=%s GROUP BY user_id, name
+                ORDER BY n DESC LIMIT 10""", (chat,))
+    medals = ["🥇", "🥈", "🥉"] + ["▫️"] * 7
+    api("sendMessage", chat_id=chat, text="🏆 Trivia leaderboard\n\n" + "\n".join(
+        f"{medals[k]} {r['name']}: {r['n']}" for k, r in enumerate(rows)) if rows
+        else "No trivia winners yet. Try /trivia!")
+
+def g_say(text):
+    return lambda chat, user, arg: api("sendMessage", chat_id=chat, text=text() if callable(text) else text)
+
+def g_wyr(chat, user, arg):
+    a, b = random.choice(WYR)
+    api("sendPoll", chat_id=chat, question="Would you rather…", options=[a, b], is_anonymous=False)
+
+def g_ball(chat, user, arg):
+    if not arg.strip():
+        return api("sendMessage", chat_id=chat, text="Ask a question first: /8ball will I pass?")
+    api("sendMessage", chat_id=chat, text=f"🎱 {random.choice(BALL)}")
+
+def g_ship(chat, user, arg):
+    (a, b) = pick_members(chat, 2)
+    pct = random.Random(f"{min(a['user_id'], b['user_id'])}{max(a['user_id'], b['user_id'])}").randint(1, 100)
+    api("sendMessage", chat_id=chat, text=f"💘 {a['name']} + {b['name']}\nCompatibility: {pct}%")
+
+def g_legend(chat, user, arg):
+    today = datetime.now(TZ).date()
+    row = q("SELECT name, title FROM daily WHERE chat_id=%s AND day=%s", (chat, today), True)
+    if not row:
+        p = pick_members(chat, 1)[0]
+        q("INSERT INTO daily VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+          (chat, today, p["user_id"], p["name"], random.choice(TITLES)))
+        row = q("SELECT name, title FROM daily WHERE chat_id=%s AND day=%s", (chat, today), True)
+    api("sendMessage", chat_id=chat, text=f"👑 Legend of the day: {row['name']}\nTitle: {row['title']}")
+
+GROUP_CMDS = {"trivia": g_trivia, "leaderboard": g_board, "8ball": g_ball, "wyr": g_wyr, "ship": g_ship,
+              "legend": g_legend, "help": g_say(GROUP_HELP), "start": g_say(GROUP_HELP),
+              "truth": g_say(lambda: "🕵️ TRUTH: " + random.choice(TRUTHS)),
+              "dare": g_say(lambda: "🔥 DARE: " + random.choice(DARES))}
+for _name, _emoji in DICE.items():
+    GROUP_CMDS[_name] = lambda chat, user, arg, e=_emoji: api("sendDice", chat_id=chat, emoji=e)
+
+def on_group(m):
+    chat, user = m["chat"]["id"], m.get("from") or {}
+    for new in m.get("new_chat_members", []):
+        if new.get("is_bot"):
+            if new.get("username", "").lower() == BOTNAME.lower():
+                api("sendMessage", chat_id=chat, text="Hi everyone! 🎉 Make me an admin so I can see who joins.\n\n" + GROUP_HELP)
+            continue
+        remember(chat, new)
+        api("sendMessage", chat_id=chat, text=random.choice(WELCOME).format(n=new.get("first_name", "friend")))
+    remember(chat, user)
+    text = m.get("text", "")
+    if not text.startswith("/"):
+        return
+    word, _, arg = text.partition(" ")
+    cmd, _, target = word[1:].partition("@")
+    if target and target.lower() != BOTNAME.lower():
+        return
+    fn = GROUP_CMDS.get(cmd.lower())
+    if fn:
+        try:
+            fn(chat, user, arg)
+        except ValueError as e:
+            api("sendMessage", chat_id=chat, text=str(e))
+
+def on_group_button(cb):
+    m, user = cb["message"], cb["from"]
+    chat, parts = m["chat"]["id"], cb["data"].split(":")
+    remember(chat, user)
+    if parts[:2] != ["g", "t"]:
+        return api("answerCallbackQuery", callback_query_id=cb["id"])
+    text, opts, right = QUIZ[int(parts[2])]
+    if int(parts[3]) != right:
+        return api("answerCallbackQuery", callback_query_id=cb["id"], text="❌ Not that one. Try again!")
+    name = user.get("first_name", "Someone")
+    won = q("""INSERT INTO trivia_wins VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING user_id""",
+            (chat, m["message_id"], user["id"], name), True)
+    if not won:
+        return api("answerCallbackQuery", callback_query_id=cb["id"], text="Too slow, someone got it!")
+    api("answerCallbackQuery", callback_query_id=cb["id"], text="🎉 Correct!")
+    api("editMessageText", chat_id=chat, message_id=m["message_id"],
+        text=f"🧠 TRIVIA\n\n{text}\n\n🏆 {name} got it first! Answer: {opts[right]}")
+
 # ===== WEBHOOK AND DASHBOARD =====
 app = Flask(__name__)
 app.secret_key = os.environ["SECRET_KEY"]
@@ -785,6 +950,11 @@ BOTNAME = api("getMe")["result"]["username"]
 api("setMyCommands", commands=[{"command": c, "description": d} for c, d in [
     ("start", "Open the menu"), ("find", "Find an assignment"), ("convert", "Convert a file"),
     ("sheet", "Make an Excel sheet"), ("help", "How to use this bot")]])
+api("setMyCommands", scope={"type": "all_group_chats"}, commands=[{"command": c, "description": d} for c, d in [
+    ("trivia", "Quiz question, fastest wins"), ("leaderboard", "Trivia winners"), ("truth", "Truth question"),
+    ("dare", "Dare"), ("wyr", "Would you rather poll"), ("8ball", "Ask the magic ball"),
+    ("ship", "Pair two members"), ("legend", "Legend of the day"), ("dice", "Roll a dice"),
+    ("slots", "Spin the slots"), ("help", "All group commands")]])
 
 def same(a, b):
     return hmac.compare_digest(a.encode(), b.encode())
@@ -798,7 +968,17 @@ def webhook():
         return "ok"     # Telegram retried an update we already have
     cb = u.get("callback_query")
     m = cb["message"] if cb else u.get("message")
-    if not m or m["chat"]["type"] != "private":
+    if not m:
+        return "ok"
+    if m["chat"]["type"] in ("group", "supergroup"):
+        CTX.tapped = None
+        try:
+            on_group_button(cb) if cb else on_group(m)
+        except Exception as e:      # group games must never break the bot
+            q("INSERT INTO failures(what,error) VALUES(%s,%s)",
+              (f"group {m['chat']['id']}", repr(e).replace(TOKEN, "***")[:500]))
+        return "ok"
+    if m["chat"]["type"] != "private":
         return "ok"
     user = (cb or m)["from"]
     chat, uid, name = m["chat"]["id"], user["id"], user.get("first_name", "")
